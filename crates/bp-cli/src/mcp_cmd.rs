@@ -36,7 +36,7 @@ pub(crate) fn save(doc: &toml_edit::DocumentMut) -> Result<()> {
 }
 
 /// The `[mcp]` table, created implicit (only `[mcp.<name>]` headers).
-fn mcp_table(doc: &mut toml_edit::DocumentMut) -> &mut toml_edit::Table {
+pub(crate) fn mcp_table(doc: &mut toml_edit::DocumentMut) -> &mut toml_edit::Table {
     // `mcp = { ... }` inline: made a table, its servers kept.
     if let Some(inline) = doc.get("mcp").and_then(|i| i.as_inline_table()).cloned() {
         let mut t = inline.into_table();

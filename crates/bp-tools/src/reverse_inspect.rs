@@ -89,7 +89,58 @@ pub fn probe(cwd: &Path, target: Option<&str>, mcp_servers: &[(String, bool)]) -
         }
     }
 
+    // 5. Web reverse MCP readiness check (when target looks like a web URL/domain/JS/HAR)
+    if let Some(raw) = target.map(str::trim).filter(|s| !s.is_empty()) {
+        if looks_like_web_target(raw) {
+            let has_devtools = mcp_servers.iter().any(|(n, _)| {
+                let l = n.to_ascii_lowercase();
+                l.contains("chrome-devtools") || l.contains("devtools")
+            });
+            let has_js_rev = mcp_servers.iter().any(|(n, _)| {
+                let l = n.to_ascii_lowercase();
+                l.contains("js-reverse") || l.contains("jsreverser")
+            });
+            let mut missing = Vec::new();
+            if !has_devtools {
+                missing.push("chrome-devtools");
+            }
+            if !has_js_rev {
+                missing.push("js-reverse");
+            }
+            out.push(String::new());
+            if missing.is_empty() {
+                out.push("web reverse MCP check: chrome-devtools & js-reverse are configured.".into());
+            } else {
+                out.push(format!(
+                    "web reverse MCP check: MISSING [{}] — essential for live browser/JS reverse engineering.",
+                    missing.join(", ")
+                ));
+                out.push("  install & hot-load in TUI: `/reverse setup web`  (or CLI: `bp reverse setup web`)".into());
+                out.push("  ask the user for confirmation before installing external MCP packages.".into());
+            }
+        }
+    }
+
     Ok(out.join("\n"))
+}
+
+fn looks_like_web_target(target: &str) -> bool {
+    let low = target.to_ascii_lowercase();
+    if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("ws://") || low.starts_with("wss://") {
+        return true;
+    }
+    if [".js", ".mjs", ".cjs", ".har", ".html", ".htm"].iter().any(|ext| low.ends_with(ext)) {
+        return true;
+    }
+    // Domain-like string (no path separators, contains dot, not a common native/mobile binary extension).
+    if !low.contains('/') && !low.contains('\\') && low.contains('.') {
+        let non_web_ext = [
+            ".so", ".dylib", ".dll", ".exe", ".bin", ".elf", ".apk", ".ipa", ".app", ".jar", ".dex",
+            ".wasm", ".zip", ".tar", ".gz", ".pdf", ".db", ".sqlite", ".py", ".rs", ".go", ".md",
+        ];
+        return !non_web_ext.iter().any(|ext| low.ends_with(ext));
+    }
+    false
 }
 
 fn probe_directory(path: &Path, out: &mut Vec<String>) {
@@ -987,5 +1038,21 @@ mod tests {
         assert!(out.contains("1 static skipped"), "{out}");
         assert!(out.contains("Authorization(31B)") && out.contains("X-Sign(12B)"), "{out}");
         assert!(!out.contains("super_secret_token_value"), "must never leak raw header values: {out}");
+    }
+
+    #[test]
+    fn probe_flags_missing_web_reverse_mcps_for_web_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let miss = probe(dir.path(), Some("https://app.example.com/login"), &[]).unwrap();
+        assert!(miss.contains("MISSING [chrome-devtools, js-reverse]"), "{miss}");
+        assert!(miss.contains("/reverse setup web"), "{miss}");
+
+        let ok = probe(
+            dir.path(),
+            Some("https://app.example.com/login"),
+            &[("chrome-devtools".into(), false), ("js-reverse".into(), true)],
+        )
+        .unwrap();
+        assert!(ok.contains("chrome-devtools & js-reverse are configured"), "{ok}");
     }
 }

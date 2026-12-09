@@ -4,6 +4,7 @@ mod goal;
 mod init;
 mod login;
 mod mcp_cmd;
+mod reverse_setup;
 mod review;
 mod rpc;
 mod sched;
@@ -86,7 +87,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: SchedCmd,
     },
-    /// Reverse Mode playbook pack inspection (`bp reverse pack status|list`)
+    /// Reverse Mode tools (`bp reverse setup web`, `bp reverse doctor`, `bp reverse pack status|list`)
     Reverse {
         #[command(subcommand)]
         cmd: ReverseCmd,
@@ -99,6 +100,39 @@ enum ReverseCmd {
     Pack {
         #[command(subcommand)]
         cmd: ReversePackCmd,
+    },
+    /// Install and configure required reverse-engineering MCP servers
+    Setup {
+        #[command(subcommand)]
+        cmd: ReverseSetupCmd,
+    },
+    /// Diagnose runtimes, Web Reverse MCPs, Chrome CDP reachability, and native reverse tools
+    Doctor {
+        /// Chrome remote debugging URL to probe
+        #[arg(long, default_value = reverse_setup::DEFAULT_BROWSER_URL)]
+        browser_url: String,
+    },
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum ReverseSetupCmd {
+    /// Install & configure `chrome-devtools` and `js-reverse` MCP servers into ~/.bp/mcp/
+    Web {
+        /// Chrome remote debugging URL passed via --browserUrl
+        #[arg(long, default_value = reverse_setup::DEFAULT_BROWSER_URL)]
+        browser_url: String,
+        /// Omit --browserUrl on chrome-devtools so it launches its own isolated Chrome
+        #[arg(long)]
+        managed_chrome: bool,
+        /// Mark both servers `enabled = true` in config.toml (default: false, on-demand)
+        #[arg(long)]
+        enable: bool,
+        /// Force reinstall even if already configured or present
+        #[arg(long)]
+        reinstall: bool,
+        /// Remove bp-managed Web MCP installations and their managed entries in config.toml
+        #[arg(long)]
+        clean: bool,
     },
 }
 
@@ -554,6 +588,31 @@ async fn subcommand(cmd: Cmd) -> Result<i32> {
                         );
                     }
                 }
+            }
+            ReverseCmd::Setup { cmd } => match cmd {
+                ReverseSetupCmd::Web {
+                    browser_url,
+                    managed_chrome,
+                    enable,
+                    reinstall,
+                    clean,
+                } => {
+                    let opts = reverse_setup::WebSetupOptions {
+                        browser_url,
+                        managed_chrome,
+                        enable,
+                        reinstall,
+                        clean,
+                    };
+                    let outcome = reverse_setup::setup_web(&opts)?;
+                    println!("{}", outcome.render());
+                    if !clean && !enable {
+                        println!("\nTip: use `/reverse setup web` or `/mcp` in TUI to hot-load them in an active session.");
+                    }
+                }
+            },
+            ReverseCmd::Doctor { browser_url } => {
+                println!("{}", reverse_setup::doctor(&browser_url)?);
             }
         },
     }

@@ -2580,7 +2580,8 @@ impl App {
         let Some(rev) = self.reverse.clone() else {
             return self.notice("Reverse Mode controller is unavailable in this session.");
         };
-        match arg.trim() {
+        let trimmed = arg.trim();
+        match trimmed {
             "" | "status" => self.notice(rev.status_text()),
             "on" => {
                 rev.set_active(true);
@@ -2591,7 +2592,76 @@ impl App {
                 self.notice("◈ Reverse Mode disabled (state remains saved in .bp/reverse/state.json).");
             }
             "pack" => self.notice(rev.pack_status()),
-            other => self.notice(format!("Usage: /reverse [on|off|status|pack] (got `{other}`)")),
+            "doctor" => {
+                let h = self.handle.clone();
+                self.notice("◈ Running Reverse Mode doctor…");
+                tokio::spawn(async move {
+                    let msg = tokio::task::spawn_blocking(|| {
+                        crate::reverse_setup::doctor(crate::reverse_setup::DEFAULT_BROWSER_URL)
+                    })
+                    .await
+                    .map_err(|e| format!("doctor task failed: {e}"))
+                    .and_then(|r| r.map_err(|e| e.to_string()));
+                    match msg {
+                        Ok(report) => h.emit(AgentEvent::Notice { message: report }),
+                        Err(e) => h.emit(AgentEvent::Notice { message: format!("◈ Reverse doctor failed: {e}") }),
+                    }
+                });
+            }
+            s if s == "setup web" || s.starts_with("setup web ") => {
+                let mut opts = crate::reverse_setup::WebSetupOptions::default();
+                let rest = s.strip_prefix("setup web").unwrap_or("").trim();
+                let mut parts = rest.split_whitespace();
+                while let Some(tok) = parts.next() {
+                    match tok {
+                        "--managed-chrome" => opts.managed_chrome = true,
+                        "--reinstall" => opts.reinstall = true,
+                        "--enable" => opts.enable = true,
+                        "--clean" => opts.clean = true,
+                        "--browser-url" => {
+                            if let Some(u) = parts.next() {
+                                opts.browser_url = u.to_string();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let h = self.handle.clone();
+                let mcp = self.mcp.clone();
+                let clean = opts.clean;
+                self.notice(if clean {
+                    "◈ Cleaning bp-managed Web Reverse MCPs…"
+                } else {
+                    "◈ Setting up Web Reverse MCPs (`chrome-devtools` & `js-reverse`) in background…"
+                });
+                tokio::spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || crate::reverse_setup::setup_web(&opts))
+                        .await
+                        .map_err(|e| format!("setup task failed: {e}"))
+                        .and_then(|r| r.map_err(|e| e.to_string()));
+                    match res {
+                        Ok(outcome) => {
+                            let mut note = outcome.render();
+                            if !clean {
+                                if let Some(mcp) = mcp {
+                                    for (name, cfg) in &outcome.servers {
+                                        mcp.register_server(name.clone(), cfg.clone(), true);
+                                    }
+                                    rev.set_mcp_servers(mcp.inventory());
+                                    note.push_str("\n\n◈ Hot-loaded `chrome-devtools` and `js-reverse` into this session (connecting now; tools available on the next turn).");
+                                }
+                            }
+                            h.emit(AgentEvent::Notice { message: note });
+                        }
+                        Err(e) => h.emit(AgentEvent::Notice {
+                            message: format!("◈ Web Reverse MCP setup failed: {e}"),
+                        }),
+                    }
+                });
+            }
+            other => self.notice(format!(
+                "Usage: /reverse [on|off|status|pack|setup web|doctor] (got `{other}`)"
+            )),
         }
     }
 
@@ -4473,6 +4543,8 @@ fn arg_choices(cmd: &str) -> &'static [(&'static str, &'static str)] {
             ("off", "disable Reverse Mode"),
             ("status", "show current gate, phase, evidence, and circuit breaker"),
             ("pack", "show built-in and local overlay playbook pack status"),
+            ("setup web", "install & hot-load chrome-devtools + js-reverse MCP servers"),
+            ("doctor", "diagnose runtimes, Web Reverse MCPs, and Chrome CDP 9222"),
         ],
         "summary" => &[("on", "show what the agent is doing"), ("off", "hide it")],
         "kill" => &[("all", "stop every background terminal")],
@@ -4529,8 +4601,8 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "reverse",
-        arg: Some("[on|off|status|pack]"),
-        about: "toggle Reverse Mode (Startup Gate, E1-E4 evidence, 3-strike breaker, playbooks)",
+        arg: Some("[on|off|status|pack|setup web|doctor]"),
+        about: "toggle Reverse Mode, inspect packs, or install/hot-load Web Reverse MCPs",
     },
     Command {
         name: "auto",

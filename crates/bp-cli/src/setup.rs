@@ -379,18 +379,22 @@ pub fn build(o: &SetupOptions) -> Result<Built> {
                 session_id: session_id.clone(),
                 cwd: cwd.clone(),
             }));
+            // Always attach dynamic MCP source so runtime hot-registered servers
+            // (e.g. `/reverse setup web`) become available immediately without restart.
+            tools.set_dynamic(Arc::new(bp_tools::mcp::McpTools(mcp.clone())));
         }
         if !mcp.is_empty() && !o.read_only {
-            tools.set_dynamic(Arc::new(bp_tools::mcp::McpTools(mcp.clone())));
             tools.add(Arc::new(bp_tools::mcp::McpLoadTool::new(mcp.clone())));
         }
     }
     let modes = builtins.modes.clone();
     let mut hooks = builtins.hooks;
     hooks.push(Arc::new(DateNote { started: session_date.clone() }));
-    if !o.no_tools && !mcp.is_empty() && !o.read_only {
+    if !o.no_tools && !o.read_only {
         hooks.push(Arc::new(bp_tools::mcp::McpHook { mcp: mcp.clone() }));
-        mcp.eager();
+        if !mcp.is_empty() {
+            mcp.eager();
+        }
     }
     let budget = Arc::new(bp_core::budget::Budget::new(o.max_cost));
     hooks.push(budget.clone() as Arc<dyn Hooks>);

@@ -243,7 +243,7 @@ pub fn tool_name(server: &str, tool: &str) -> String {
 }
 
 pub struct Mcp {
-    configs: BTreeMap<String, McpServerConfig>,
+    configs: Mutex<BTreeMap<String, McpServerConfig>>,
     /// Servers on in this session; `/mcp` switches them.
     active: Mutex<std::collections::BTreeSet<String>>,
     /// Servers whose tools this session has loaded. Only these are offered:
@@ -290,7 +290,7 @@ impl Mcp {
     pub fn new(configs: BTreeMap<String, McpServerConfig>) -> Arc<Self> {
         let active = configs.iter().filter(|(_, c)| c.enabled != Some(false)).map(|(n, _)| n.clone()).collect();
         Arc::new(Mcp {
-            configs,
+            configs: Mutex::new(configs),
             active: Mutex::new(active),
             loaded: Mutex::new(Default::default()),
             servers: Default::default(),
@@ -305,7 +305,29 @@ impl Mcp {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.configs.is_empty()
+        self.configs.lock().unwrap().is_empty()
+    }
+
+    /// Snapshot `(name, active)` of all configured MCP servers.
+    pub fn inventory(&self) -> Vec<(String, bool)> {
+        let active = self.active.lock().unwrap();
+        self.configs
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|name| (name.clone(), active.contains(name)))
+            .collect()
+    }
+
+    /// Register or update an MCP server in this running session (hot-reload)
+    /// without requiring a restart. If `activate` is true, connects immediately
+    /// and announces its tools on the next turn.
+    pub fn register_server(self: &Arc<Self>, name: String, cfg: McpServerConfig, activate: bool) {
+        self.configs.lock().unwrap().insert(name.clone(), cfg);
+        self.failed.lock().unwrap().remove(&name);
+        if activate {
+            self.set_active(&name, true);
+        }
     }
 
     /// Connect the active servers not connected yet, in parallel; a failure
@@ -313,13 +335,18 @@ impl Mcp {
     pub async fn start(self: &Arc<Self>) {
         self.begun.store(true, std::sync::atomic::Ordering::Relaxed);
         let _one_at_a_time = self.connecting.lock().await;
-        let todo: Vec<String> = {
+        let todo: Vec<(String, McpServerConfig)> = {
+            let configs = self.configs.lock().unwrap();
             let (active, servers, failed) = (self.active.lock().unwrap(), self.servers.lock().unwrap(), self.failed.lock().unwrap());
-            active.iter().filter(|n| !servers.contains_key(*n) && !failed.contains_key(*n)).cloned().collect()
+            active
+                .iter()
+                .filter(|n| !servers.contains_key(*n) && !failed.contains_key(*n))
+                .filter_map(|n| configs.get(n).cloned().map(|cfg| (n.clone(), cfg)))
+                .collect()
         };
-        let futs = todo.iter().filter_map(|name| self.configs.get(name).map(|cfg| (name, cfg))).map(|(name, cfg)| {
+        let futs = todo.into_iter().map(|(name, cfg)| {
             let http = self.http.clone();
-            async move { (name.clone(), tokio::time::timeout(CONNECT_TIMEOUT * 2, connect(name, cfg, &http)).await) }
+            async move { (name.clone(), tokio::time::timeout(CONNECT_TIMEOUT * 2, connect(&name, &cfg, &http)).await) }
         });
         for (name, r) in futures::future::join_all(futs).await {
             let error = match r {
@@ -342,7 +369,7 @@ impl Mcp {
     /// Switches a server on or off for this session. On connects it in the
     /// background (so its tools are counted); off disconnects it.
     pub fn set_active(self: &Arc<Self>, name: &str, on: bool) -> bool {
-        if !self.configs.contains_key(name) {
+        if !self.configs.lock().unwrap().contains_key(name) {
             return false;
         }
         if on {
@@ -376,6 +403,7 @@ impl Mcp {
         let ready: Vec<(String, Vec<String>, Option<String>)> = {
             let mut on = self.switched_on.lock().unwrap();
             let servers = self.servers.lock().unwrap();
+            let configs = self.configs.lock().unwrap();
             let ready: Vec<String> = on.iter().filter(|n| servers.get(*n).is_some_and(|s| s.alive())).cloned().collect();
             ready
                 .into_iter()
@@ -383,7 +411,7 @@ impl Mcp {
                     on.remove(&n);
                     let s = &servers[&n];
                     let tools = s.tools.iter().filter_map(|t| t.get("name").and_then(Value::as_str)).map(|t| tool_name(&n, t)).collect();
-                    (n.clone(), tools, self.configs.get(&n).and_then(|c| c.description.clone()))
+                    (n.clone(), tools, configs.get(&n).and_then(|c| c.description.clone()))
                 })
                 .collect()
         };
@@ -409,8 +437,9 @@ impl Mcp {
     }
 
     pub fn status(&self) -> Vec<McpStatus> {
+        let configs = self.configs.lock().unwrap();
         let (active, servers, failed) = (self.active.lock().unwrap(), self.servers.lock().unwrap(), self.failed.lock().unwrap());
-        self.configs
+        configs
             .iter()
             .map(|(name, c)| McpStatus {
                 name: name.clone(),
@@ -428,7 +457,7 @@ impl Mcp {
     /// other waits for the `mcp` tool, so a session pays only for what it
     /// actually reaches for.
     pub fn eager(self: &Arc<Self>) {
-        let eager: Vec<String> = self.configs.iter().filter(|(_, c)| c.lazy == Some(false)).map(|(n, _)| n.clone()).collect();
+        let eager: Vec<String> = self.configs.lock().unwrap().iter().filter(|(_, c)| c.lazy == Some(false)).map(|(n, _)| n.clone()).collect();
         if eager.is_empty() {
             return;
         }
@@ -451,11 +480,11 @@ impl Mcp {
         tokio::spawn(async move {
             for delay in [1, 5, 30] {
                 tokio::time::sleep(Duration::from_secs(delay)).await;
-                let Some(cfg) = me.configs.get(&name) else { break };
+                let Some(cfg) = me.configs.lock().unwrap().get(&name).cloned() else { break };
                 if !me.active.lock().unwrap().contains(&name) {
                     break;
                 }
-                if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_secs(60), connect(&name, cfg, &me.http)).await {
+                if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_secs(60), connect(&name, &cfg, &me.http)).await {
                     if !me.active.lock().unwrap().contains(&name) {
                         s.shutdown();
                         break;
@@ -621,7 +650,7 @@ impl Mcp {
     /// if needed, and returns the tool names now on offer. The `mcp` tool
     /// calls this; a connect failure unloads it again and is returned.
     pub async fn load(self: &Arc<Self>, name: &str) -> Result<Vec<String>, String> {
-        if !self.configs.contains_key(name) {
+        if !self.configs.lock().unwrap().contains_key(name) {
             return Err(format!("no MCP server `{name}`; available: {}", self.available().join(", ")));
         }
         self.active.lock().unwrap().insert(name.to_string());
@@ -671,14 +700,16 @@ pub struct McpLoadTool {
 
 impl McpLoadTool {
     pub fn new(mcp: Arc<Mcp>) -> Self {
+        let configs = mcp.configs.lock().unwrap();
         let servers: Vec<String> = mcp
             .available()
             .into_iter()
-            .map(|name| match mcp.configs.get(&name).and_then(|c| c.description.clone()) {
+            .map(|name| match configs.get(&name).and_then(|c| c.description.clone()) {
                 Some(about) => format!("{name} ({about})"),
                 None => name,
             })
             .collect();
+        drop(configs);
         let description = if servers.is_empty() {
             "No MCP servers are switched on for this session.".to_string()
         } else {
@@ -710,9 +741,10 @@ impl Tool for McpLoadTool {
         match server {
             None => {
                 let loaded = self.mcp.loaded.lock().unwrap().clone();
+                let configs = self.mcp.configs.lock().unwrap();
                 let mut lines = Vec::new();
                 for name in self.mcp.available() {
-                    let about = self.mcp.configs.get(&name).and_then(|c| c.description.clone()).unwrap_or_default();
+                    let about = configs.get(&name).and_then(|c| c.description.clone()).unwrap_or_default();
                     let state = if loaded.contains(&name) { "loaded" } else { "not loaded" };
                     lines.push(format!("- {name} ({state}){}", if about.is_empty() { String::new() } else { format!(" — {about}") }));
                 }
