@@ -1333,10 +1333,8 @@ impl ReverseTool {
             format!("{} At least one active E1 (runtime) or E2 (offline replay) evidence recorded", mark(has_e12)),
             format!("{} No unresolved 3-strike dynamic circuit breakers", mark(no_tripped)),
             format!("{} Current phase reached `package` or `review` (now `{}`)", mark(s.phase >= ReversePhase::Package), s.phase.as_str()),
-            format!(
-                "[ ] Manual check: reproducible replay verified (2-3x read-only/offline, or single authorized check for side-effect endpoints) + counterexample tested"
-            ),
-            format!("[ ] Manual check: ANALYSIS.md updated & no raw credentials/tokens/cookies committed"),
+            "[ ] Manual check: reproducible replay verified (2-3x read-only/offline, or single authorized check for side-effect endpoints) + counterexample tested".to_string(),
+            "[ ] Manual check: ANALYSIS.md updated & no raw credentials/tokens/cookies committed".to_string(),
         ];
         if has_index {
             lines.push("[ ] Workspace index mode detected: APP_ANALYSIS_INDEX.md synced".into());
