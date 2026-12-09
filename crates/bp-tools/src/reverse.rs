@@ -14,6 +14,7 @@
 //! on, then stays: a session started with `--reverse` has it from its first
 //! request, and `/reverse on` later costs one re-read, `/reverse off` none.
 
+use crate::reverse_inspect;
 use crate::reverse_pack::PackCatalog;
 use async_trait::async_trait;
 use bp_core::hooks::{Hooks, ToolCallView, ToolGate, TurnRequest};
@@ -22,11 +23,12 @@ use bp_core::{Tool, ToolCtx, ToolOutput};
 use bp_llm::ToolSpec;
 use bp_types::{Message, Part};
 use chrono::{DateTime, Utc};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 const MAX_DYNAMIC_FAILURES: u32 = 3;
 
@@ -219,6 +221,8 @@ pub struct ReverseController {
     load_error: Mutex<Option<String>>,
     /// Read on first use: a session not in Reverse Mode never reads it.
     catalog: Mutex<Option<PackCatalog>>,
+    /// Configured MCP servers `(name, enabled)` reported by `reverse(action="probe")`.
+    mcp_servers: Mutex<Vec<(String, bool)>>,
 }
 
 impl ReverseController {
@@ -232,7 +236,12 @@ impl ReverseController {
             state: Mutex::new(state),
             load_error: Mutex::new(load_error),
             catalog: Mutex::new(None),
+            mcp_servers: Mutex::new(Vec::new()),
         })
+    }
+
+    pub fn set_mcp_servers(&self, servers: Vec<(String, bool)>) {
+        *self.mcp_servers.lock().unwrap() = servers;
     }
 
     pub fn is_active(&self) -> bool {
@@ -396,6 +405,7 @@ impl ReverseController {
                 chains.join(", ")
             ));
         }
+        out.push_str("- Inspect actions: `probe` (Step 0 triage), `slice_text` (minified JS byte-offset/search/beautify), `inspect_bin` (`hex`/`strings`/`entropy`), `triage_har` (redacted API grouping).\n");
         if self.announce.swap(false, Ordering::Relaxed) {
             let platform = s.gate.as_ref().map(|g| g.platform.clone()).filter(|p| p != "unknown");
             let cat = self.catalog();
@@ -460,6 +470,239 @@ fn patch_only_changes_drafts(input: &str, cwd: &Path) -> bool {
     !paths.is_empty() && paths.into_iter().all(|p| is_reverse_draft_path(p, cwd))
 }
 
+/// Paths allowed to store raw captured traffic/artifacts (exempt from credential redaction).
+fn is_raw_capture_path(path: &str, cwd: &Path) -> bool {
+    if is_reverse_draft_path(path, cwd) {
+        return true;
+    }
+    let p = crate::fs_tools::resolve(cwd, path);
+    if let Ok(rel) = p.strip_prefix(cwd) {
+        if let Some(first) = rel.components().next() {
+            let name = first.as_os_str().to_string_lossy().to_ascii_lowercase();
+            return matches!(name.as_str(), "captures" | "artifacts" | ".captures");
+        }
+    }
+    false
+}
+
+/// Extract `(path, added_text)` pairs from an `apply_patch` unified patch input.
+fn patch_added_entries(input: &str) -> Vec<(&str, String)> {
+    let mut out: Vec<(&str, String)> = Vec::new();
+    let mut current_path: Option<&str> = None;
+    let mut current_buf = String::new();
+    for line in input.lines() {
+        if let Some(p) = line
+            .strip_prefix("*** Update File: ")
+            .or_else(|| line.strip_prefix("*** Add File: "))
+            .or_else(|| line.strip_prefix("*** Move to: "))
+        {
+            if let Some(prev) = current_path.take() {
+                if !current_buf.is_empty() {
+                    out.push((prev, std::mem::take(&mut current_buf)));
+                }
+            }
+            current_path = Some(p.trim());
+        } else if line.starts_with("*** ") {
+            if let Some(prev) = current_path.take() {
+                if !current_buf.is_empty() {
+                    out.push((prev, std::mem::take(&mut current_buf)));
+                }
+            }
+        } else if current_path.is_some() && line.starts_with('+') && !line.starts_with("+++") {
+            current_buf.push_str(&line[1..]);
+            current_buf.push('\n');
+        }
+    }
+    if let Some(prev) = current_path {
+        if !current_buf.is_empty() {
+            out.push((prev, current_buf));
+        }
+    }
+    out
+}
+
+fn looks_like_placeholder(val: &str) -> bool {
+    let low = val.to_ascii_lowercase();
+    low.contains("redacted")
+        || low.contains("placeholder")
+        || low.contains("example")
+        || low.contains("your_")
+        || low.contains("dummy")
+        || low.contains("fake")
+        || low.contains("xxxx")
+        || low.contains("****")
+        || low.contains("${")
+        || low.contains("os.environ")
+        || low.contains("process.env")
+        || low.contains("std::env")
+        || val.starts_with('<')
+        || val.starts_with('{')
+}
+
+/// Detect high-confidence live credentials in deliverable docs/scripts without echoing values.
+fn detect_secret_in_text(text: &str) -> Option<&'static str> {
+    if text.contains("-----BEGIN PRIVATE KEY-----")
+        || text.contains("-----BEGIN RSA PRIVATE KEY-----")
+        || text.contains("-----BEGIN EC PRIVATE KEY-----")
+        || text.contains("-----BEGIN OPENSSH PRIVATE KEY-----")
+    {
+        return Some("PEM private key block");
+    }
+
+    static JWT_RE: OnceLock<Regex> = OnceLock::new();
+    let jwt = JWT_RE.get_or_init(|| {
+        Regex::new(r"eyJ[A-Za-z0-9_-]{12,}\.eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{16,}").unwrap()
+    });
+    if let Some(m) = jwt.find(text) {
+        if !looks_like_placeholder(m.as_str()) {
+            return Some("raw JWT token");
+        }
+    }
+
+    static API_KEY_RE: OnceLock<Regex> = OnceLock::new();
+    let api_key = API_KEY_RE.get_or_init(|| {
+        Regex::new(r"\b(?:sk-[A-Za-z0-9_-]{24,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})\b").unwrap()
+    });
+    if let Some(m) = api_key.find(text) {
+        if !looks_like_placeholder(m.as_str()) {
+            return Some("live API key");
+        }
+    }
+
+    static BEARER_RE: OnceLock<Regex> = OnceLock::new();
+    let bearer = BEARER_RE.get_or_init(|| {
+        Regex::new(r"(?i)Bearer\s+([A-Za-z0-9._~+/=-]{28,})").unwrap()
+    });
+    for cap in bearer.captures_iter(text) {
+        if let Some(tok) = cap.get(1) {
+            let s = tok.as_str();
+            if !looks_like_placeholder(s) && s.chars().any(|c| c.is_ascii_digit()) && s.chars().any(|c| c.is_ascii_alphabetic()) {
+                return Some("raw Bearer token");
+            }
+        }
+    }
+
+    static COOKIE_RE: OnceLock<Regex> = OnceLock::new();
+    let cookie = COOKIE_RE.get_or_init(|| {
+        Regex::new(r"(?im)(?:^|['\x22\s])Cookie['\x22]?\s*[:=]\s*['\x22]?([^'\x22\r\n]{48,})").unwrap()
+    });
+    for cap in cookie.captures_iter(text) {
+        if let Some(val) = cap.get(1) {
+            let s = val.as_str();
+            if s.contains('=') && !looks_like_placeholder(s) {
+                return Some("raw Cookie header");
+            }
+        }
+    }
+
+    None
+}
+
+/// External MCP tools that mutate target state, inject hooks, patch binaries, replay traffic, or drive UI.
+fn is_mutating_reverse_mcp(tool_name: &str) -> bool {
+    let Some((_, op)) = tool_name.split_once("__") else {
+        return false;
+    };
+    let low = op.to_ascii_lowercase();
+    // Strip nested proxy prefixes (e.g. `amux_amux__ida-pro__patch` -> `patch`).
+    let action = low.rsplit("__").next().unwrap_or(low.as_str());
+    const MUTATING_EXACT: &[&str] = &[
+        "patch",
+        "patch_asm",
+        "put_int",
+        "inject_hook",
+        "hook_function",
+        "create_hook",
+        "inject_preload_script",
+        "inject_stealth",
+        "reverse_replay_entry",
+        "start_live_capture",
+        "reverse_start_live_analysis",
+        "reset_environment",
+        "throttling",
+        "click",
+        "click_element",
+        "fill",
+        "fill_form",
+        "type_text",
+        "press_key",
+        "drag",
+        "set_value",
+        "upload_file",
+        "navigate_page",
+        "evaluate_script",
+        "evaluate_on_callframe",
+        "py_eval",
+        "handle_dialog",
+        "perform_secondary_action",
+    ];
+    MUTATING_EXACT.contains(&action)
+        || action.starts_with("inject_")
+        || action.starts_with("patch_")
+        || action.starts_with("start_live_")
+}
+
+/// MCP tools that perform live dynamic hooking/instrumentation/breakpoint injection.
+fn is_dynamic_injection_mcp(tool_name: &str) -> bool {
+    let Some((_, op)) = tool_name.split_once("__") else {
+        return false;
+    };
+    let low = op.to_ascii_lowercase();
+    let action = low.rsplit("__").next().unwrap_or(low.as_str());
+    matches!(
+        action,
+        "inject_hook"
+            | "hook_function"
+            | "create_hook"
+            | "inject_preload_script"
+            | "trace_function"
+            | "set_breakpoint"
+            | "set_breakpoint_on_text"
+            | "break_on_xhr"
+    )
+}
+
+/// Identify the dynamic-injection chain key for a tool call, if it is a dynamic injection attempt.
+fn dynamic_chain_of(call: &ToolCallView<'_>) -> Option<String> {
+    if call.name == "bash" {
+        let cmd = call.args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+        return crate::reverse_bash::injection(cmd).map(|tool| format!("bash:{tool}"));
+    }
+    if is_dynamic_injection_mcp(call.name) {
+        return Some(format!("mcp:{}", call.name));
+    }
+    None
+}
+
+/// Heuristic detection of dynamic injection crash/attach/anti-debug failures in tool output.
+fn looks_like_dynamic_crash(out: &ToolOutput) -> bool {
+    if out.is_error {
+        return true;
+    }
+    let low = out.text.to_ascii_lowercase();
+    const SIGNALS: &[&str] = &[
+        "sigkill",
+        "sigsegv",
+        "sigtrap",
+        "sigabrt",
+        "process terminated",
+        "process crashed",
+        "failed to attach",
+        "failed to spawn",
+        "unable to find process",
+        "unable to connect to remote frida-server",
+        "frida.processnotfounderror",
+        "frida.transporterror",
+        "frida.servernotrunningerror",
+        "ptrace",
+        "tracerpid",
+        "anti-debug",
+        "killed: 9",
+        "segmentation fault",
+    ];
+    SIGNALS.iter().any(|s| low.contains(s))
+}
+
 pub struct ReverseHook {
     pub controller: Arc<ReverseController>,
     pub tool_spec: ToolSpec,
@@ -488,6 +731,47 @@ impl Hooks for ReverseHook {
             (s.phase, s.gate.is_some(), s.tripped_chains.iter().cloned().collect::<Vec<_>>())
         };
         let cwd = &self.controller.cwd;
+
+        // 1. Credential Redaction Gate (always active in Reverse Mode for non-capture deliverables).
+        match call.name {
+            "write" => {
+                let path = call.args.get("filePath").and_then(|v| v.as_str()).unwrap_or("");
+                let content = call.args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                if !is_raw_capture_path(path, cwd) {
+                    if let Some(kind) = detect_secret_in_text(content) {
+                        return ToolGate::Block(format!(
+                            "Reverse Mode redaction gate blocked writing a {kind} into `{path}`. Replace live credentials/tokens/cookies with placeholders or env vars (`os.environ[...]`), or store raw captures under `captures/` or `.bp/reverse/`."
+                        ));
+                    }
+                }
+            }
+            "edit" => {
+                let path = call.args.get("filePath").and_then(|v| v.as_str()).unwrap_or("");
+                let new_str = call.args.get("newString").and_then(|v| v.as_str()).unwrap_or("");
+                if !is_raw_capture_path(path, cwd) {
+                    if let Some(kind) = detect_secret_in_text(new_str) {
+                        return ToolGate::Block(format!(
+                            "Reverse Mode redaction gate blocked editing a {kind} into `{path}`. Replace live credentials/tokens/cookies with placeholders or env vars, or keep raw captures under `captures/` or `.bp/reverse/`."
+                        ));
+                    }
+                }
+            }
+            "apply_patch" => {
+                let input = call.args.get("input").or_else(|| call.args.get("patch")).and_then(|v| v.as_str()).unwrap_or("");
+                for (path, added) in patch_added_entries(input) {
+                    if !is_raw_capture_path(path, cwd) {
+                        if let Some(kind) = detect_secret_in_text(&added) {
+                            return ToolGate::Block(format!(
+                                "Reverse Mode redaction gate blocked patching a {kind} into `{path}`. Replace live credentials/tokens/cookies with placeholders or env vars, or keep raw captures under `captures/` or `.bp/reverse/`."
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        // 2. Startup Gate enforcement (pre-gate read-only boundary, including mutating MCP tools).
         if phase == ReversePhase::Intake || !has_gate {
             match call.name {
                 "write" | "edit" => {
@@ -514,18 +798,68 @@ impl Hooks for ReverseHook {
                         ));
                     }
                 }
+                name if is_mutating_reverse_mcp(name) => {
+                    return ToolGate::Block(format!(
+                        "Reverse Mode intake gate is not locked yet: mutating/injecting MCP tool `{name}` is blocked during Step 0. Use read-only MCP queries or `reverse(action=\"probe\", ...)` first, then lock the gate via `reverse(action=\"set_gate\", ...)`."
+                    ));
+                }
                 _ => {}
             }
-        } else if call.name == "bash" && !tripped.is_empty() {
-            let cmd = call.args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            if let Some(tool) = crate::reverse_bash::injection(cmd) {
+        } else if !tripped.is_empty() {
+            // 3. Tripped circuit breaker hard lock (blocks dynamic injection CLI and MCP hooks).
+            if let Some(chain) = dynamic_chain_of(call) {
                 return ToolGate::Block(format!(
-                    "The circuit breaker is tripped on [{}]: `{tool}` is refused after 3 failed dynamic attempts. Go back to static analysis, record the finding as E3 evidence and reset with `reverse(action=\"reset_attempt\", chain=..., evidence=<its id>, reason=...)`.",
+                    "The circuit breaker is tripped on [{}]: dynamic injection (`{chain}`) is refused after {MAX_DYNAMIC_FAILURES} failed attempts. Go back to static analysis, record the finding as E3 evidence and reset with `reverse(action=\"reset_attempt\", chain=..., evidence=<its id>, reason=...)`.",
                     tripped.join(", ")
                 ));
             }
         }
         ToolGate::Allow
+    }
+
+    async fn after_tool(&self, call: &ToolCallView<'_>, out: &mut ToolOutput) {
+        if !self.controller.is_active() {
+            return;
+        }
+        let (phase, has_gate) = {
+            let s = self.controller.state.lock().unwrap();
+            (s.phase, s.gate.is_some())
+        };
+        if phase == ReversePhase::Intake || !has_gate {
+            return;
+        }
+        let Some(chain) = dynamic_chain_of(call) else {
+            return;
+        };
+        let failed = looks_like_dynamic_crash(out);
+        let res = self.controller.update(|s| {
+            if s.tripped_chains.contains(&chain) {
+                return Ok(None);
+            }
+            if !failed {
+                s.attempts.insert(chain.clone(), 0);
+                return Ok(Some(0u32));
+            }
+            let count = s.attempts.entry(chain.clone()).or_insert(0);
+            *count += 1;
+            let cur = *count;
+            if cur >= MAX_DYNAMIC_FAILURES {
+                s.tripped_chains.insert(chain.clone());
+                s.tripped_at.insert(chain.clone(), Utc::now());
+            }
+            Ok(Some(cur))
+        });
+        if let Ok(Some(cur)) = res {
+            if cur >= MAX_DYNAMIC_FAILURES {
+                out.text.push_str(&format!(
+                    "\n\n[Reverse Mode Circuit Breaker] Auto-tripped on `{chain}` after {cur}/{MAX_DYNAMIC_FAILURES} consecutive dynamic failures. Further dynamic injection calls are now hard-blocked. Return to static analysis, record new E3 evidence via `reverse(action=\"add_evidence\", level=\"E3\", ...)`, and unlock with `reverse(action=\"reset_attempt\", chain=\"{chain}\", evidence=<id>, reason=\"...\")`."
+                ));
+            } else if cur > 0 {
+                out.text.push_str(&format!(
+                    "\n\n[Reverse Mode] Recorded dynamic failure {cur}/{MAX_DYNAMIC_FAILURES} on `{chain}` (breaker trips at {MAX_DYNAMIC_FAILURES})."
+                ));
+            }
+        }
     }
 }
 
@@ -550,7 +884,7 @@ impl Tool for ReverseTool {
     }
 
     fn description(&self) -> String {
-        "Manage Reverse Mode state, Startup Gate, phased progression, graded evidence (E1-E4), 3-strike dynamic circuit breaker, and on-demand playbooks. Persists to `.bp/reverse/state.json` across compactions. A tripped breaker refuses frida and kin until reset_attempt cites new E3 (static) evidence.".into()
+        "Manage Reverse Mode state, Startup Gate, phased progression, graded evidence (E1-E4), 3-strike dynamic circuit breaker, on-demand playbooks, and read-only reverse inspection (`probe`, `slice_text`, `inspect_bin`, `triage_har`). Persists to `.bp/reverse/state.json` across compactions. A tripped breaker refuses frida and kin until reset_attempt cites new E3 (static) evidence.".into()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -561,6 +895,10 @@ impl Tool for ReverseTool {
                     "type": "string",
                     "enum": [
                         "status",
+                        "probe",
+                        "slice_text",
+                        "inspect_bin",
+                        "triage_har",
                         "set_gate",
                         "set_phase",
                         "add_evidence",
@@ -573,7 +911,15 @@ impl Tool for ReverseTool {
                     ],
                     "description": "Operation to perform."
                 },
-                "target": {"type": "string", "description": "set_gate: app name, domain, package, bundle id, or binary path"},
+                "target": {"type": "string", "description": "probe/set_gate: local file/dir path, app name, domain, package, or bundle id"},
+                "path": {"type": "string", "description": "slice_text/inspect_bin/triage_har: local file path relative to cwd or absolute"},
+                "offset": {"description": "slice_text/inspect_bin: byte offset as integer or hex string (e.g. 0 or \"0x1000\")"},
+                "length": {"type": "integer", "description": "slice_text (64..16384, default 4000) / inspect_bin hex (16..4096, default 256)"},
+                "query": {"type": "string", "description": "slice_text (regex offset search) / inspect_bin strings (substring filter) / triage_har (URL filter)"},
+                "format": {"type": "boolean", "description": "slice_text: force lightweight JS/JSON beautification (auto-enabled for minified JS)"},
+                "mode": {"type": "string", "description": "inspect_bin: hex | strings | entropy (default hex)"},
+                "min_len": {"type": "integer", "description": "inspect_bin strings: minimum ASCII string length (4..64, default 6)"},
+                "host": {"type": "string", "description": "triage_har: optional hostname substring filter"},
                 "platform": {"type": "string", "description": "set_gate/playbooks: web | android | ios | macos | miniapp | binary | unknown"},
                 "version": {"type": "string", "description": "set_gate: observed version/build/arch or `unknown`"},
                 "scope": {"type": "string", "description": "set_gate: authorized scope or `unknown`"},
@@ -608,6 +954,10 @@ impl Tool for ReverseTool {
         };
         match action {
             "status" => ToolOutput::ok(self.controller.status_text()),
+            "probe" => self.exec_probe(&args).await,
+            "slice_text" => self.exec_slice_text(&args).await,
+            "inspect_bin" => self.exec_inspect_bin(&args).await,
+            "triage_har" => self.exec_triage_har(&args).await,
             "set_gate" => self.exec_set_gate(&args),
             "set_phase" => self.exec_set_phase(&args),
             "add_evidence" => self.exec_add_evidence(&args),
@@ -659,6 +1009,87 @@ impl Tool for ReverseTool {
 }
 
 impl ReverseTool {
+    async fn exec_probe(&self, args: &serde_json::Value) -> ToolOutput {
+        let cwd = self.controller.cwd.clone();
+        let target = arg_opt_str(args, "target")
+            .or_else(|| arg_opt_str(args, "path"))
+            .map(str::to_string);
+        let mcps = self.controller.mcp_servers.lock().unwrap().clone();
+        match tokio::task::spawn_blocking(move || reverse_inspect::probe(&cwd, target.as_deref(), &mcps)).await {
+            Ok(Ok(text)) => ToolOutput::ok(text),
+            Ok(Err(e)) => ToolOutput::err(e),
+            Err(e) => ToolOutput::err(format!("probe task failed: {e}")),
+        }
+    }
+
+    async fn exec_slice_text(&self, args: &serde_json::Value) -> ToolOutput {
+        let path = match arg_opt_str(args, "path").or_else(|| arg_opt_str(args, "target")).map(str::trim) {
+            Some(p) if !p.is_empty() => p.to_string(),
+            _ => return ToolOutput::err("slice_text requires non-empty `path`"),
+        };
+        let offset = match reverse_inspect::parse_offset(args.get("offset")) {
+            Ok(o) => o,
+            Err(e) => return ToolOutput::err(e),
+        };
+        let length = args.get("length").and_then(|v| v.as_u64()).unwrap_or(4000) as usize;
+        let query = arg_opt_str(args, "query").map(str::to_string);
+        let format_js = args.get("format").and_then(|v| v.as_bool());
+        let cwd = self.controller.cwd.clone();
+        match tokio::task::spawn_blocking(move || {
+            reverse_inspect::slice_text(&cwd, &path, offset, length, query.as_deref(), format_js)
+        })
+        .await
+        {
+            Ok(Ok(text)) => ToolOutput::ok(text),
+            Ok(Err(e)) => ToolOutput::err(e),
+            Err(e) => ToolOutput::err(format!("slice_text task failed: {e}")),
+        }
+    }
+
+    async fn exec_inspect_bin(&self, args: &serde_json::Value) -> ToolOutput {
+        let path = match arg_opt_str(args, "path").or_else(|| arg_opt_str(args, "target")).map(str::trim) {
+            Some(p) if !p.is_empty() => p.to_string(),
+            _ => return ToolOutput::err("inspect_bin requires non-empty `path`"),
+        };
+        let offset = match reverse_inspect::parse_offset(args.get("offset")) {
+            Ok(o) => o,
+            Err(e) => return ToolOutput::err(e),
+        };
+        let length = args.get("length").and_then(|v| v.as_u64()).unwrap_or(256) as usize;
+        let mode = arg_opt_str(args, "mode").unwrap_or("hex").to_string();
+        let min_len = args.get("min_len").and_then(|v| v.as_u64()).unwrap_or(6) as usize;
+        let query = arg_opt_str(args, "query").map(str::to_string);
+        let cwd = self.controller.cwd.clone();
+        match tokio::task::spawn_blocking(move || {
+            reverse_inspect::inspect_bin(&cwd, &path, offset, length, &mode, min_len, query.as_deref())
+        })
+        .await
+        {
+            Ok(Ok(text)) => ToolOutput::ok(text),
+            Ok(Err(e)) => ToolOutput::err(e),
+            Err(e) => ToolOutput::err(format!("inspect_bin task failed: {e}")),
+        }
+    }
+
+    async fn exec_triage_har(&self, args: &serde_json::Value) -> ToolOutput {
+        let path = match arg_opt_str(args, "path").or_else(|| arg_opt_str(args, "target")).map(str::trim) {
+            Some(p) if !p.is_empty() => p.to_string(),
+            _ => return ToolOutput::err("triage_har requires non-empty `path`"),
+        };
+        let host = arg_opt_str(args, "host").map(str::to_string);
+        let query = arg_opt_str(args, "query").map(str::to_string);
+        let cwd = self.controller.cwd.clone();
+        match tokio::task::spawn_blocking(move || {
+            reverse_inspect::triage_har(&cwd, &path, host.as_deref(), query.as_deref())
+        })
+        .await
+        {
+            Ok(Ok(text)) => ToolOutput::ok(text),
+            Ok(Err(e)) => ToolOutput::err(e),
+            Err(e) => ToolOutput::err(format!("triage_har task failed: {e}")),
+        }
+    }
+
     fn exec_set_gate(&self, args: &serde_json::Value) -> ToolOutput {
         const FIELDS: [&str; 10] = ["target", "platform", "version", "scope", "environment", "tools", "existing", "delivery", "risks", "next"];
         let mut v: Vec<String> = Vec::with_capacity(FIELDS.len());
@@ -1181,5 +1612,147 @@ mod tests {
         assert!(ra.text.contains("ev-001") && rb.text.contains("ev-002"), "{} / {}", ra.text, rb.text);
         let s = load_state(dir.path()).unwrap().unwrap();
         assert_eq!(s.evidence.iter().map(|e| e.summary.as_str()).collect::<Vec<_>>(), ["from a", "from b"]);
+    }
+
+    #[tokio::test]
+    async fn redaction_gate_blocks_secrets_in_deliverables_but_allows_captures_and_placeholders() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = ReverseController::new(dir.path().to_path_buf(), true);
+        let tool = ReverseTool { controller: ctrl.clone() };
+        let hook = ReverseHook { controller: ctrl.clone(), tool_spec: tool.spec() };
+        let c = ctx(dir.path());
+        assert!(!gate(&tool, &c).await.is_error);
+        assert!(!tool.execute(json!({"action": "set_phase", "phase": "recon"}), &c).await.is_error);
+
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IlVzZXIifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let blk = gate_of(&hook, "write", json!({"filePath": "ANALYSIS.md", "content": format!("token: {jwt}")})).await;
+        match blk {
+            ToolGate::Block(msg) => {
+                assert!(msg.contains("redaction gate") && msg.contains("JWT"), "{msg}");
+                assert!(!msg.contains(jwt), "error message must never echo the secret");
+            }
+            ToolGate::Allow => panic!("JWT write into ANALYSIS.md must be blocked"),
+        }
+
+        // PEM private key via edit and raw Cookie via apply_patch are blocked too.
+        let pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----";
+        assert!(matches!(
+            gate_of(&hook, "edit", json!({"filePath": "client.py", "oldString": "x", "newString": pem})).await,
+            ToolGate::Block(_)
+        ));
+        let cookie_patch = "*** Begin Patch\n*** Add File: replay.py\n+headers = {'Cookie': 'sessionid=abcdef0123456789abcdef0123456789; csrftoken=9876543210abcdef'}\n*** End Patch";
+        assert!(matches!(
+            gate_of(&hook, "apply_patch", json!({"input": cookie_patch})).await,
+            ToolGate::Block(_)
+        ));
+
+        // Raw captures directory and placeholders are allowed.
+        assert!(matches!(
+            gate_of(&hook, "write", json!({"filePath": "captures/raw.txt", "content": jwt})).await,
+            ToolGate::Allow
+        ));
+        assert!(matches!(
+            gate_of(&hook, "write", json!({"filePath": "client.py", "content": "headers = {'Authorization': f'Bearer {os.environ[\"TOKEN\"]}'}"})).await,
+            ToolGate::Allow
+        ));
+    }
+
+    #[tokio::test]
+    async fn mcp_tiering_blocks_mutating_mcp_before_gate_and_allows_readonly_mcp() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = ReverseController::new(dir.path().to_path_buf(), true);
+        let tool = ReverseTool { controller: ctrl.clone() };
+        let hook = ReverseHook { controller: ctrl.clone(), tool_spec: tool.spec() };
+
+        for mutating in [
+            "ida-pro__patch",
+            "amux_amux__ida-pro__put_int",
+            "js-reverse__inject_hook",
+            "amux_amux__charles__reverse_replay_entry",
+            "chrome-devtools__evaluate_script",
+        ] {
+            assert!(
+                matches!(gate_of(&hook, mutating, json!({})).await, ToolGate::Block(_)),
+                "{mutating} should be blocked pre-gate"
+            );
+        }
+        for readonly in [
+            "ida-pro__decompile",
+            "amux_amux__ida-pro__list_funcs",
+            "js-reverse__get_script_source",
+            "charles__query_recorded_traffic",
+            "chrome-devtools__list_network_requests",
+        ] {
+            assert!(
+                matches!(gate_of(&hook, readonly, json!({})).await, ToolGate::Allow),
+                "{readonly} should be allowed pre-gate"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn after_tool_auto_trips_breaker_and_before_tool_locks_until_e3_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = ReverseController::new(dir.path().to_path_buf(), true);
+        let tool = ReverseTool { controller: ctrl.clone() };
+        let hook = ReverseHook { controller: ctrl.clone(), tool_spec: tool.spec() };
+        let c = ctx(dir.path());
+        assert!(!gate(&tool, &c).await.is_error);
+        assert!(!tool.execute(json!({"action": "set_phase", "phase": "recon"}), &c).await.is_error);
+
+        let msg = Message::assistant(vec![]);
+        let frida_args = json!({"command": "frida -U -f com.demo.app -l hook.js"});
+        let call = ToolCallView { id: "c1", name: "bash", args: &frida_args, message: &msg, part_index: 0 };
+
+        // 3 consecutive crash outputs automatically trip the circuit breaker.
+        for i in 1..=3 {
+            let mut out = ToolOutput::ok("Process terminated (SIGKILL) while attaching");
+            hook.after_tool(&call, &mut out).await;
+            if i < 3 {
+                assert!(out.text.contains(&format!("{i}/3")), "{}", out.text);
+            } else {
+                assert!(out.text.contains("Auto-tripped on `bash:frida`"), "{}", out.text);
+            }
+        }
+
+        // Both bash frida and dynamic-injection MCP tools are now hard-blocked.
+        assert!(matches!(gate_of(&hook, "bash", frida_args.clone()).await, ToolGate::Block(_)));
+        assert!(matches!(gate_of(&hook, "js-reverse__inject_hook", json!({})).await, ToolGate::Block(_)));
+
+        // Adding new static E3 evidence and resetting unlocks dynamic calls.
+        let ev = tool
+            .execute(
+                json!({"action": "add_evidence", "level": "E3", "summary": "found anti-frida pthread", "source": "objdump"}),
+                &c,
+            )
+            .await;
+        assert!(ev.text.contains("ev-001"), "{}", ev.text);
+        let rst = tool
+            .execute(
+                json!({"action": "reset_attempt", "chain": "bash:frida", "evidence": "ev-001", "reason": "identified pthread check"}),
+                &c,
+            )
+            .await;
+        assert!(!rst.is_error, "{}", rst.text);
+        assert!(matches!(gate_of(&hook, "bash", frida_args).await, ToolGate::Allow));
+    }
+
+    #[tokio::test]
+    async fn reverse_inspect_actions_work_through_reverse_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.js"), "var a=1;function sign(x){return x+42;}var b=2;").unwrap();
+        let ctrl = ReverseController::new(dir.path().to_path_buf(), true);
+        ctrl.set_mcp_servers(vec![("ida-pro".into(), true)]);
+        let tool = ReverseTool { controller: ctrl };
+        let c = ctx(dir.path());
+
+        let probed = tool.execute(json!({"action": "probe", "target": "app.js"}), &c).await;
+        assert!(!probed.is_error && probed.text.contains("ida-pro: enabled"), "{}", probed.text);
+
+        let searched = tool.execute(json!({"action": "slice_text", "path": "app.js", "query": "function sign"}), &c).await;
+        assert!(!searched.is_error && searched.text.contains("@ offset 8"), "{}", searched.text);
+
+        let hex = tool.execute(json!({"action": "inspect_bin", "path": "app.js", "mode": "hex", "length": 16}), &c).await;
+        assert!(!hex.is_error && hex.text.contains("00000000"), "{}", hex.text);
     }
 }

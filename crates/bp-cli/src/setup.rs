@@ -364,6 +364,12 @@ pub fn build(o: &SetupOptions) -> Result<Built> {
             s.enabled = Some(true);
         }
     }
+    let mut mcp_inventory: Vec<(String, bool)> = servers
+        .iter()
+        .map(|(name, cfg)| (name.clone(), cfg.enabled == Some(true)))
+        .collect();
+    mcp_inventory.sort_by(|a, b| a.0.cmp(&b.0));
+    reverse.set_mcp_servers(mcp_inventory);
     let mcp = bp_tools::mcp::Mcp::new(servers);
     if o.no_tools {
         tools = bp_core::ToolRegistry::new();

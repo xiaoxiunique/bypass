@@ -18,6 +18,7 @@ pub mod profile;
 pub mod replace;
 pub mod reverse;
 mod reverse_bash;
+pub mod reverse_inspect;
 pub mod reverse_pack;
 pub mod schedule;
 pub mod search;
