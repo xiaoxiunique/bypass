@@ -7,14 +7,30 @@ time, peak memory (RSS of the agent's own processes, sampled) and tokens
 (from the agent's JSON events) are recorded.
 
 Agents are `name[:model]` (name: bp, claude, codex, agy, opencode); a bare
-name uses BENCH_MODEL. Compare agents on the same model:
+name uses BENCH_MODEL. bp's model is `provider/model`, the others' as they
+name it. Compare agents on the same model, through the same endpoint:
 
-    bench/run.py --runs 3 --agents bp:ccproxy/claude-sonnet-5-5,claude:claude-sonnet-5-5
+    BENCH_BP_PROVIDERS=bench-providers.toml \
+      bench/run.py --runs 3 --agents bp:relay/claude-sonnet-5-5,claude:claude-sonnet-5-5
+
+where bench-providers.toml gives bp the endpoint Claude Code uses (keep it
+out of the repository, it holds a key):
+
+    [provider.relay]
+    api = "anthropic"
+    base_url = "https://relay.example/v1"
+    api_key = "..."
+    models = ["claude-sonnet-5-5"]
 
 Every agent runs from a clean profile built for the run (see `profiles`):
 the auth and providers it needs to reach the model, and none of the user's
-own instructions, plugins, hooks, skills or MCP servers. BENCH_BP_PROVIDERS
-may name a TOML file of extra `[provider.*]` tables for bp.
+own instructions, plugins, hooks, skills or MCP servers. bp's providers are
+those of ~/.config/bp/config.toml plus BENCH_BP_PROVIDERS'.
+
+Environment: BENCH_MODEL (the model of a bare agent name), BENCH_TIMEOUT
+(seconds a run may take, 600), BENCH_BP_PROVIDERS, BENCH_AGY_PROXY (a proxy
+for agy), BENCH_TRACE (a folder to keep every run's event stream in),
+BP_BIN (the bp binary, target/release/bp).
 """
 import argparse
 import atexit
@@ -25,7 +41,6 @@ import fnmatch
 import json
 import os
 import shutil
-import socket
 import subprocess
 import tempfile
 import threading
@@ -202,14 +217,10 @@ def section(text, prefix):
 
 
 def proxy_env():
-    """agy reaches Google through the local proxy when one is up (as the
-    user's `agy` shell function does)."""
-    try:
-        socket.create_connection(("127.0.0.1", 7899), timeout=1).close()
-    except OSError:
-        return {}
-    p = "http://127.0.0.1:7899"
-    return {"http_proxy": p, "https_proxy": p, "HTTP_PROXY": p, "HTTPS_PROXY": p}
+    """agy through BENCH_AGY_PROXY (`http://host:port`) when set, for where
+    Google is reached through a proxy."""
+    p = os.environ.get("BENCH_AGY_PROXY", "").strip()
+    return {"http_proxy": p, "https_proxy": p, "HTTP_PROXY": p, "HTTPS_PROXY": p} if p else {}
 
 
 def profiles(tmp):
