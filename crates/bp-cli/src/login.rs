@@ -1,6 +1,7 @@
-//! `bp login opencode <name>`: an OpenCode console account signed in by
-//! its owner approving a link (they need not be at this machine), whose Go
-//! models become the provider `<name>`. `bp logout <name>` forgets it.
+//! `bp login opencode <name>`: another of your OpenCode console accounts or
+//! workspaces (say, work and personal), signed in by approving a link in a
+//! browser signed in to it; its Go models become the provider `<name>`.
+//! `bp logout <name>` forgets it.
 
 use anyhow::{bail, Result};
 use bp_core::opencode_accounts as acc;
@@ -20,7 +21,7 @@ pub async fn run(service: Option<&str>, name: Option<&str>, url: &str) -> Result
         bail!("a provider named {name} exists already; pick another name");
     }
     let dc = acc::start(url).await?;
-    println!("Send this link to the account's owner. They open it signed in to opencode.ai and approve:\n\n  {}\n\n  code: {}  (valid for {} minutes)\n\nWaiting for approval…", dc.url, dc.user_code, dc.expires_in / 60);
+    println!("Open this link in a browser signed in to that opencode.ai account and approve:\n\n  {}\n\n  code: {}  (valid for {} minutes)\n\nWaiting for approval…", dc.url, dc.user_code, dc.expires_in / 60);
     let (access, refresh, expires) = acc::wait(&dc).await?;
     let email = acc::email(url, &access).await?;
     // Each workspace, and whether it has a Go subscription.

@@ -1,7 +1,7 @@
 //! OpenCode console accounts bp signs in to itself (`bp login opencode
-//! <name>`), for a subscription that is not the one OpenCode is signed in
-//! to — a friend's, approved by its owner in their own browser through the
-//! console's device flow. Each is bp's own session: its tokens are kept in
+//! <name>`), for a workspace other than the one OpenCode is signed in to
+//! (work and personal, say), approved in a browser through the console's
+//! device flow. Each is bp's own session: its tokens are kept in
 //! `~/.bp/accounts.json` and renewed here, apart from OpenCode's login, and
 //! it becomes a provider named after it, serving that workspace's Go models.
 

@@ -64,7 +64,7 @@ enum Cmd {
     Config,
     /// Edit one model's system prompt in $EDITOR: bp prompt deepseek-v4.1-flash (seeded from its built-in prompt; new sessions use it)
     Prompt { model: String },
-    /// Sign in to an OpenCode console account: bp login opencode work (owner approves a link); without arguments, lists accounts
+    /// Sign in to another OpenCode console account or workspace: bp login opencode work (approve a link in a browser signed in to it); without arguments, lists accounts
     Login {
         /// Only `opencode` for now
         service: Option<String>,

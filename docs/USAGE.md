@@ -112,7 +112,7 @@ Providers are merged at startup (`config.toml` always wins over auto-discovered 
 | `~/.config/bp/config.toml` `[provider.<name>]` | Explicit provider configuration | — |
 | Environment variables | Auto-registers `anthropic`, `openai`, `openrouter`, `deepseek` when `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, or `DEEPSEEK_API_KEY` is set | Set explicit `[provider.<name>]` to override |
 | OpenCode logins (opt-in) | Reads OpenCode `auth.json` / console config when enabled | `opencode_import = true` (default `false`) |
-| `bp login opencode <name>` | OAuth device login stored in `~/.bp/accounts.json` (`0600`) | `bp logout <name>` |
+| `bp login opencode <name>` | Another of your OpenCode accounts or workspaces (e.g. work and personal), OAuth device login stored in `~/.bp/accounts.json` (`0600`) | `bp logout <name>` |
 | CC Switch entries (opt-in) | Reads CC Switch Codex / named Claude entries when enabled | `ccswitch_import = true` (default `false`), `ccswitch_claude = [...]` |
 | magpie (opt-in) | Reads the local magpie gateway's `/v1/models` at each start | `magpie_import = true` (default `false`); `MAGPIE_ADDR` moves the gateway |
 
