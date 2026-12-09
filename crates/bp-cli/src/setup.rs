@@ -319,6 +319,7 @@ pub fn build(o: &SetupOptions) -> Result<Built> {
     let fleet = bp_tools::fleet::Fleet::new();
     let parent_sent: Arc<std::sync::OnceLock<_>> = Arc::default();
     // The task tool's subagents, and the TUI's side conversations.
+    let reverse = bp_tools::reverse::ReverseController::new(cwd.clone(), o.reverse_mode);
     let children = Arc::new(crate::child::Children {
         cfg: cfg.clone(),
         model: model.clone(),
@@ -334,6 +335,7 @@ pub fn build(o: &SetupOptions) -> Result<Built> {
         oracle: crate::child::pick_oracle(&cfg, &registry),
         fleet: fleet.clone(),
         custom: if o.no_tools { Vec::new() } else { bp_tools::agent_files::discover(&cwd) },
+        reverse: reverse.clone(),
     });
     let builtins = bp_tools::builtins(bp_tools::BuiltinOptions {
         tmp_dir: state.join("tmp"),
@@ -352,9 +354,8 @@ pub fn build(o: &SetupOptions) -> Result<Built> {
         fleet: Some(fleet.clone()),
         skills: skills.clone(),
         questions: questions.clone(),
-        reverse_mode: o.reverse_mode,
+        reverse: reverse.clone(),
     });
-    let reverse = builtins.reverse.clone();
     let mut tools = builtins.tools;
     // `mcp_all_on`: every server starts, whatever its own `enabled` says.
     let mut servers = cfg.mcp.clone();

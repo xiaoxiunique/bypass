@@ -59,14 +59,7 @@ fn is_plan_file(path: &str, cwd: &Path) -> bool {
 }
 
 fn patch_only_changes_plans(input: &str, cwd: &Path) -> bool {
-    let mut paths = Vec::new();
-    for line in input.lines() {
-        for prefix in ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "] {
-            if let Some(path) = line.strip_prefix(prefix) {
-                paths.push(path.trim());
-            }
-        }
-    }
+    let paths = crate::patch::touched_paths(input);
     !paths.is_empty() && paths.into_iter().all(|p| is_plan_file(p, cwd))
 }
 

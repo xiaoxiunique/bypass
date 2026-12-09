@@ -30,7 +30,7 @@ Reverse Mode 用于把未知客户端、接口或二进制，变成**可验证�
 进入任何目标前，按两步完成启动门禁：
 
 - **Step 0（只读探针）**：先读已有 `README` / `ANALYSIS.md` / 总索引，执行只读探针（`file`、`ls`、`ps`、`adb devices`、工具 `--version` 等）收集真实观察值。
-- **Step 1（提交并锁存 Gate）**：调用 `reverse(action="set_gate", ...)` 锁存以下固定字段，并向用户输出摘要。未锁存 Gate 前，Hook 会硬拦截目标交付物写入与已知注入/代理命令。
+- **Step 1（提交并锁存 Gate）**：调用 `reverse(action="set_gate", ...)` 锁存以下固定字段，并向用户输出摘要。未锁存 Gate 前，Hook 会硬拦截目标交付物写入，bash 只放行只读探针。
 
 ```text
 REVERSE GATE
@@ -51,7 +51,7 @@ next:          <下一步只读动作>
 1. 每一项都必须来自 Step 0 的实际观察。确实无法观测的写 `unknown`，不得凭空猜测。
 2. 工具不可用是 blocker，不是“先做着看看”。报告 blocker 后才能继续别的分支。
 3. 范围不清、目标归属不清、授权不清时，停止并提问；不得用“先分析再说”绕过。
-4. Gate 锁存前，Hook 仅放行只读工具以及 `.bp/reverse/**` 或系统临时目录下的草稿写入；硬拦截目标路径写入与高风险注入/设备改动命令。
+4. Gate 锁存前，Hook 仅放行只读工具、只读 bash 探针，以及 `.bp/reverse/**` 或系统临时目录下的草稿写入；其余写入、注入与设备改动命令一律拦截。子代理（`task`）共用同一 Gate。
 5. 目标平台无法归类时，先问用户，不要硬套某个 playbook。
 
 ---
@@ -75,10 +75,10 @@ next:          <下一步只读动作>
 | 规则 | 执行层 | 行为 |
 |---|---|---|
 | Gate 锁存前禁止写目标交付物 | **Hook 硬拦截** | 拦截 `.bp/reverse/**` 与系统临时目录之外的 `write`/`edit`/`apply_patch` |
-| Gate 锁存前禁止高风险注入/代理命令 | **Hook 硬拦截 + Prompt** | 拦截明显的 `frida` / `adb push` / `adb install` / `mitmproxy` 等命令，放行只读探针 |
+| Gate 锁存前 bash 只读 | **Hook 硬拦截（白名单）** | 每条命令都必须在只读白名单内（`ls`/`cat`/`file`/`strings`/`otool`/`readelf`/`grep`/`rg`/`find`（无 `-exec`/`-delete`）/`ps`/`adb devices`/`adb shell getprop`/`git log` 等，或 `<工具> --version`）；输出只能重定向到 `/dev/null`、`.bp/reverse/` 或临时目录；`$(…)`、反引号、`sh -c`、`eval`、`xargs`、`sudo` 一律拦截 |
 | 阶段不可跳级、回退必须写 `reason` | **工具硬校验** | `set_phase` 校验前置条件（如进 `recon` 需先有 Gate，进 `package` 需有 E1/E2 证据） |
-| 同一动态链路连续失败 3 次强制停动态 | **工具硬熔断** | `record_attempt(result="fail")` 第 3 次自动锁定该链路，必须回到静态闭环后由 `reset_attempt` 说明新静态证据再解锁 |
-| 跨 Compaction 状态持久化 | **状态文件 + Hook 尾部注入** | 持久化到 `.bp/reverse/state.json`，每次请求通过 `req.tail` 回注紧凑状态（不改 `system prompt`，零破坏 Prompt Cache） |
+| 同一动态链路连续失败 3 次强制停动态 | **工具 + Hook 硬熔断** | `record_attempt(result="fail")` 第 3 次自动锁定该链路；锁定期间 bash 中的 `frida`/`frida-trace`/`objection`/`cycript`（含 `sudo`、`timeout`、`sh -c` 包装）被拦截，该链路不再接受 `record_attempt`；`reset_attempt` 必须引用一条熔断之后新增的有效 E3（静态）证据 id 才能解锁。注意：脚本内部 `import frida` 这类调用无法从命令行识别 |
+| 跨 Compaction 状态持久化 | **状态文件 + 随用户消息注入** | 持久化到 `.bp/reverse/state.json`（文件锁 + 写前重读，多个会话不互相覆盖；文件损坏时拒绝覆盖并提示）；紧凑状态随每条用户消息一起存入历史，不用每次请求变化的尾部注入，Prompt Cache 前缀保持稳定 |
 | 业务语义判断、授权确认、脱敏审查 | **Prompt 软纪律** | 由模型在关键节点暂停询问用户并在 `review` 阶段自查 |
 
 ### 2.2 `reverse` 工具契约
@@ -88,7 +88,7 @@ next:          <下一步只读动作>
 - `set_gate`：锁存 10 项 Gate 字段（允许明确填 `unknown`）。
 - `set_phase`：推进或回退阶段（回退必填 `reason`）。
 - `add_evidence` / `supersede_evidence`：登记 `E1`–`E4` 证据；旧结论不删除，只能标 `superseded` 或 `contradicted` 并指向新证据。
-- `record_attempt` / `reset_attempt`：按链路 key 记录动态尝试成功/失败（连败 3 次自动熔断）。
+- `record_attempt` / `reset_attempt`：按链路 key 记录动态尝试成功/失败（连败 3 次自动熔断；解锁需 `evidence` 指向熔断后新增的 E3 证据）。
 - `playbooks` / `playbook`：列出或按逻辑 `id` 读取对应 playbook 正文。
 - `checklist`：基于当前 `state.json` 自动核验交付前必备项。
 
@@ -438,8 +438,8 @@ tags = ["gate", "traffic", "triage"]
 ### 12.3 加载与 Prompt Cache 保护
 
 1. `bp-tools` 的 `build.rs` 校验 `manifest.toml` 与磁盘文件 1:1 一致，并生成 `include_str!` 条目。
-2. 未启用 Reverse Mode 时，不向 `system`、消息上下文或工具列表注入任何内容（0 token 开销）。
-3. 启用后，通过 `ReverseHook::prepare_request` 将紧凑的状态摘要与 playbook 目录（仅 `id — title (platform/phase/tags)`，不含正文）写入请求尾部 `req.tail`，**绝不修改 `system prompt` 破坏 Prompt Cache 前缀**。
+2. 未启用 Reverse Mode 时，不向 `system`、消息上下文或工具列表注入任何内容（0 token 开销），也不读取 playbook 目录。
+3. 启用后，`reverse` 工具加入工具列表并一直保留（以 `--reverse` 启动的会话从第一次请求就有；会话中途 `/reverse on` 只多一次全价重读，`/reverse off` 不再触发）。紧凑的状态摘要通过 `ReverseHook::on_user_message` 附在每条用户消息上一起存入历史，playbook 目录（仅 `id — title (platform/phase/tags)`，不含正文）只在开启后的第一条用户消息里出现一次。**绝不修改 `system prompt`，也不使用每次请求都变化的尾部注入**。
 4. 模型按需调用 `reverse(action="playbooks")` 或 `reverse(action="playbook", id="...")` 读取正文；未知 `id` 返回最近匹配与可用目录，不返回空。
 
 ### 12.4 统一 Overlay 覆盖顺序
@@ -452,7 +452,7 @@ tags = ["gate", "traffic", "triage"]
 
 安全规则：
 - overlay 只在本机存在，不进 bp、不进最终输出。
-- `path` 相对 manifest 所在目录（禁止通过 `..` 逃逸目录，除非在 `manifest.toml` 的 `[pack]` 中显式声明 `external_root` 指向用户本机目录，且仅允许读取常规文本文件）。
+- `path` 相对 manifest 所在目录（禁止通过 `..` 或符号链接逃逸目录）。只有用户级 overlay（`~/.config/bp/reverse/manifest.toml`）可以在 `[pack]` 中声明 `external_root` 指向本机目录；项目级 overlay 的 `external_root` 一律忽略并给出警告，因为被分析的仓库本身不可信，不能让它把本机任意文件送进模型上下文。
 - 模型始终只看到逻辑 `id`，永远看不到本机绝对路径。
 
 ### 12.5 状态查询与更新

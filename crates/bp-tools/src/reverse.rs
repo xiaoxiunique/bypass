@@ -1,10 +1,18 @@
-//! Reverse Mode: evidence-driven reverse-engineering workflow with hard Hook
-//! gates, 3-strike dynamic circuit breaker, compaction-resilient persistence
-//! (`.bp/reverse/state.json`), and lazy playbook pack loading.
+//! Reverse Mode: an evidence-driven reverse-engineering workflow. A Startup
+//! Gate (before it is locked, writes go only to `.bp/reverse/` or a temp
+//! dir and bash runs read-only probes, `reverse_bash`), graded evidence, a
+//! 3-strike circuit breaker on dynamic attempts (once tripped, the injection
+//! CLIs are refused until new static evidence resets it), state that
+//! outlives compaction (`.bp/reverse/state.json`), and playbooks read on
+//! demand. Subagents share the session's controller, so the gate holds
+//! for them too.
 //!
-//! Zero overhead when inactive: `reverse` tool is registered hidden and only
-//! exposed in `req.tools` + `req.tail` while Reverse Mode is active (never
-//! mutating `req.system` mid-session, preserving prompt cache prefixes).
+//! The prompt cache holds: the state reaches the model on each user message
+//! (stored with it, so it is sent the same way every time after) and in the
+//! `reverse` tool's results, never as a per-request tail. The tool is
+//! registered hidden and joins the tool list the first time Reverse Mode is
+//! on, then stays: a session started with `--reverse` has it from its first
+//! request, and `/reverse on` later costs one re-read, `/reverse off` none.
 
 use crate::reverse_pack::PackCatalog;
 use async_trait::async_trait;
@@ -12,12 +20,13 @@ use bp_core::hooks::{Hooks, ToolCallView, ToolGate, TurnRequest};
 use bp_core::tool::{arg_opt_str, arg_str};
 use bp_core::{Tool, ToolCtx, ToolOutput};
 use bp_llm::ToolSpec;
-use bp_types::Message;
+use bp_types::{Message, Part};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 const MAX_DYNAMIC_FAILURES: u32 = 3;
 
@@ -56,18 +65,6 @@ impl ReversePhase {
             "package" => Some(Self::Package),
             "review" => Some(Self::Review),
             _ => None,
-        }
-    }
-
-    fn ordinal(self) -> usize {
-        match self {
-            Self::Intake => 0,
-            Self::Recon => 1,
-            Self::Map => 2,
-            Self::Rebuild => 3,
-            Self::Verify => 4,
-            Self::Package => 5,
-            Self::Review => 6,
         }
     }
 }
@@ -186,6 +183,9 @@ pub struct ReverseState {
     pub attempts: BTreeMap<String, u32>,
     #[serde(default)]
     pub tripped_chains: BTreeSet<String>,
+    /// When each chain tripped: a reset needs static evidence newer than it.
+    #[serde(default)]
+    pub tripped_at: BTreeMap<String, DateTime<Utc>>,
     #[serde(default)]
     pub phase_history: Vec<PhaseTransition>,
 }
@@ -198,6 +198,7 @@ impl Default for ReverseState {
             evidence: Vec::new(),
             attempts: BTreeMap::new(),
             tripped_chains: BTreeSet::new(),
+            tripped_at: BTreeMap::new(),
             phase_history: Vec::new(),
         }
     }
@@ -206,23 +207,31 @@ impl Default for ReverseState {
 pub struct ReverseController {
     cwd: PathBuf,
     active: Mutex<bool>,
+    /// The `reverse` tool is in the request's tool list (from the first
+    /// time Reverse Mode is on, for good: see the module note).
+    exposed: AtomicBool,
+    /// The playbook catalog goes with the next user message, once after
+    /// Reverse Mode turns on.
+    announce: AtomicBool,
     state: Mutex<ReverseState>,
-    catalog: Mutex<PackCatalog>,
+    /// Why `state.json` could not be read. Nothing is written over it until
+    /// the user fixes or moves it.
+    load_error: Mutex<Option<String>>,
+    /// Read on first use: a session not in Reverse Mode never reads it.
+    catalog: Mutex<Option<PackCatalog>>,
 }
 
 impl ReverseController {
     pub fn new(cwd: PathBuf, active: bool) -> Arc<Self> {
-        let state = if active {
-            load_state(&cwd).unwrap_or_default()
-        } else {
-            ReverseState::default()
-        };
-        let catalog = PackCatalog::load(&cwd);
+        let (state, load_error) = if active { loaded(&cwd) } else { (ReverseState::default(), None) };
         Arc::new(ReverseController {
             cwd,
             active: Mutex::new(active),
+            exposed: AtomicBool::new(active),
+            announce: AtomicBool::new(active),
             state: Mutex::new(state),
-            catalog: Mutex::new(catalog),
+            load_error: Mutex::new(load_error),
+            catalog: Mutex::new(None),
         })
     }
 
@@ -233,12 +242,22 @@ impl ReverseController {
     pub fn set_active(&self, on: bool) {
         let mut active = self.active.lock().unwrap();
         if on && !*active {
-            if let Some(loaded) = load_state(&self.cwd) {
-                *self.state.lock().unwrap() = loaded;
-            }
-            *self.catalog.lock().unwrap() = PackCatalog::load(&self.cwd);
+            let (state, err) = loaded(&self.cwd);
+            *self.state.lock().unwrap() = state;
+            *self.load_error.lock().unwrap() = err;
+            *self.catalog.lock().unwrap() = None;
+            self.exposed.store(true, Ordering::Relaxed);
+            self.announce.store(true, Ordering::Relaxed);
         }
         *active = on;
+    }
+
+    fn catalog(&self) -> MutexGuard<'_, Option<PackCatalog>> {
+        let mut c = self.catalog.lock().unwrap();
+        if c.is_none() {
+            *c = Some(PackCatalog::load(&self.cwd));
+        }
+        c
     }
 
     pub fn phase(&self) -> ReversePhase {
@@ -251,7 +270,7 @@ impl ReverseController {
             return None;
         }
         let s = self.state.lock().unwrap();
-        let warn = if s.tripped_chains.is_empty() { "" } else { "!" };
+        let warn = if s.tripped_chains.is_empty() && self.load_error.lock().unwrap().is_none() { "" } else { "!" };
         Some(format!("◈ rev:{}{warn}", s.phase.as_str()))
     }
 
@@ -283,6 +302,9 @@ impl ReverseController {
             e_active,
             e12
         )];
+        if let Some(e) = self.load_error.lock().unwrap().as_deref() {
+            lines.push(format!("state: {e}"));
+        }
         match &s.gate {
             Some(g) => lines.push(format!(
                 "gate: LOCKED (target={}, platform={}, scope={}, delivery={})",
@@ -311,41 +333,58 @@ impl ReverseController {
         lines.join("\n")
     }
 
-    fn persist(&self, state: &ReverseState) -> Result<(), String> {
-        let path = state_path(&self.cwd);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    /// One change to the state, under a lock on `.bp/reverse/state.lock` and
+    /// applied to what is on disk, so two sessions in one project (a TUI and
+    /// a cron run) add to each other's records rather than overwrite them.
+    fn update<R>(&self, f: impl FnOnce(&mut ReverseState) -> Result<R, String>) -> Result<R, String> {
+        if let Some(e) = self.load_error.lock().unwrap().clone() {
+            return Err(format!("{e}; fix or move it, then `/reverse on` again (nothing was written over it)"));
         }
-        let tmp = path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
-        std::fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).map_err(|e| format!("cannot rename {}: {e}", path.display()))
+        let path = state_path(&self.cwd);
+        let dir = path.parent().unwrap_or(&self.cwd);
+        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("state.lock"))
+            .map_err(|e| format!("cannot open the state lock: {e}"))?;
+        lock.lock().map_err(|e| format!("cannot lock the state: {e}"))?;
+        let mut state = self.state.lock().unwrap();
+        let mut next = match load_state(&self.cwd) {
+            Ok(Some(on_disk)) => on_disk,
+            Ok(None) => state.clone(),
+            Err(e) => {
+                *self.load_error.lock().unwrap() = Some(e.clone());
+                return Err(format!("{e}; nothing was written over it"));
+            }
+        };
+        let out = f(&mut next)?;
+        persist(&path, &next)?;
+        *state = next;
+        Ok(out)
     }
 
-    fn build_tail_reminder(&self) -> String {
+    /// The state, for the user message it rides on: the gate, the phase,
+    /// the latest evidence, tripped breakers; the playbook catalog once.
+    fn reminder(&self) -> String {
         let s = self.state.lock().unwrap().clone();
-        let cat = self.catalog.lock().unwrap();
-        let platform_hint = s.gate.as_ref().map(|g| g.platform.as_str());
-        let catalog_text = cat.format_catalog(platform_hint.filter(|p| *p != "unknown"), None, None);
-
-        let mut out = String::new();
-        out.push_str("<reverse-mode-state>\n");
-        out.push_str("Reverse Mode is ACTIVE. Follow the evidence-driven workflow contract:\n");
-        out.push_str(&format!("- Current phase: `{}`\n", s.phase.as_str()));
+        let mut out = String::from("<system-reminder>\n<reverse-mode-state>\n");
+        out.push_str("Reverse Mode is ON: evidence-driven workflow, `reverse` tool for state, gate and playbooks.\n");
+        out.push_str(&format!("- Phase: `{}`\n", s.phase.as_str()));
+        if let Some(e) = self.load_error.lock().unwrap().as_deref() {
+            out.push_str(&format!("- State file unreadable ({e}): tell the user; no state change is saved until it is fixed.\n"));
+        }
         match &s.gate {
-            Some(g) => {
-                out.push_str(&format!(
-                    "- Gate LOCKED: target=`{}` platform=`{}` scope=`{}` delivery=`{}`\n",
-                    g.target, g.platform, g.scope, g.delivery
-                ));
-            }
-            None => {
-                out.push_str("- Gate NOT LOCKED: run Step 0 read-only probes, then call `reverse(action=\"set_gate\", ...)` before writing deliverables or running dynamic injection/proxies. Writes outside `.bp/reverse/` and temp dirs are hard-blocked.\n");
-            }
+            Some(g) => out.push_str(&format!(
+                "- Gate LOCKED: target=`{}` platform=`{}` scope=`{}` delivery=`{}`\n",
+                g.target, g.platform, g.scope, g.delivery
+            )),
+            None => out.push_str("- Gate NOT LOCKED: bash runs read-only probes only and files can be written only under `.bp/reverse/` or a temp dir. Probe, then call `reverse(action=\"set_gate\", ...)` with what you observed.\n"),
         }
         let active_ev: Vec<&EvidenceRecord> = s.evidence.iter().filter(|e| e.status == EvidenceStatus::Active).collect();
         if !active_ev.is_empty() {
-            out.push_str(&format!("- Active evidence ({}):\n", active_ev.len()));
+            out.push_str(&format!("- Active evidence ({}), latest:\n", active_ev.len()));
             for e in active_ev.iter().rev().take(6).rev() {
                 out.push_str(&format!("  * {} [{}]: {} ({})\n", e.id, e.level.as_str(), e.summary, e.source));
             }
@@ -353,27 +392,57 @@ impl ReverseController {
         if !s.tripped_chains.is_empty() {
             let chains: Vec<&str> = s.tripped_chains.iter().map(String::as_str).collect();
             out.push_str(&format!(
-                "- CIRCUIT BREAKER TRIPPED on [{}]: 3 consecutive dynamic failures. STOP layering hooks/patches; return to static analysis and call `reverse(action=\"reset_attempt\", chain=..., reason=...)` only with new static findings.\n",
+                "- CIRCUIT BREAKER TRIPPED on [{}]: frida, objection and the like are refused. Go back to static analysis; record what you find as E3 evidence and reset with `reverse(action=\"reset_attempt\", chain=..., evidence=<its id>, reason=...)`.\n",
                 chains.join(", ")
             ));
         }
-        out.push_str("- Use `reverse(action=\"playbook\", id=\"...\")` on demand to read any playbook body. Available playbooks:\n");
-        out.push_str(&catalog_text);
-        out.push_str("\n</reverse-mode-state>");
+        if self.announce.swap(false, Ordering::Relaxed) {
+            let platform = s.gate.as_ref().map(|g| g.platform.clone()).filter(|p| p != "unknown");
+            let cat = self.catalog();
+            let list = cat.as_ref().map(|c| c.format_catalog(platform.as_deref(), None, None)).unwrap_or_default();
+            out.push_str("- Playbooks, read one with `reverse(action=\"playbook\", id=...)`:\n");
+            out.push_str(&list);
+            out.push('\n');
+        } else {
+            out.push_str("- Playbooks: `reverse(action=\"playbooks\")` lists them.\n");
+        }
+        out.push_str("</reverse-mode-state>\n</system-reminder>");
         out
     }
+}
+
+/// The state on disk, or a default one and why the file could not be read.
+fn loaded(cwd: &Path) -> (ReverseState, Option<String>) {
+    match load_state(cwd) {
+        Ok(s) => (s.unwrap_or_default(), None),
+        Err(e) => (ReverseState::default(), Some(e)),
+    }
+}
+
+fn persist(path: &Path, state: &ReverseState) -> Result<(), String> {
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let bytes = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("cannot rename {}: {e}", path.display()))
 }
 
 fn state_path(cwd: &Path) -> PathBuf {
     cwd.join(".bp/reverse/state.json")
 }
 
-fn load_state(cwd: &Path) -> Option<ReverseState> {
-    let bytes = std::fs::read(state_path(cwd)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+/// `Ok(None)`: no state yet. `Err`: a file that cannot be read or parsed,
+/// which is not to be written over.
+fn load_state(cwd: &Path) -> Result<Option<ReverseState>, String> {
+    let path = state_path(cwd);
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{} cannot be read: {e}", path.display())),
+    };
+    serde_json::from_slice(&bytes).map(Some).map_err(|e| format!("{} is not valid Reverse Mode state: {e}", path.display()))
 }
 
-fn is_reverse_draft_path(path: &str, cwd: &Path) -> bool {
+pub(crate) fn is_reverse_draft_path(path: &str, cwd: &Path) -> bool {
     let p = crate::fs_tools::resolve(cwd, path);
     if let Ok(rel) = p.strip_prefix(cwd) {
         // Inside the workspace, ONLY `.bp/reverse/**` is permitted before Gate lock
@@ -387,50 +456,8 @@ fn is_reverse_draft_path(path: &str, cwd: &Path) -> bool {
 }
 
 fn patch_only_changes_drafts(input: &str, cwd: &Path) -> bool {
-    let mut paths = Vec::new();
-    for line in input.lines() {
-        for prefix in ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "] {
-            if let Some(path) = line.strip_prefix(prefix) {
-                paths.push(path.trim());
-            }
-        }
-    }
+    let paths = crate::patch::touched_paths(input);
     !paths.is_empty() && paths.into_iter().all(|p| is_reverse_draft_path(p, cwd))
-}
-
-/// Detect obvious dynamic-injection / device-mutation / proxy commands that must
-/// not run before the Startup Gate is locked. Read-only probes (`--version`,
-/// `adb devices`, `adb logcat -d`, `ps`, `file`, `strings`, `otool`, `readelf`)
-/// are always allowed.
-fn blocked_pre_gate_bash(command: &str) -> Option<&'static str> {
-    let lower = command.to_ascii_lowercase();
-    for seg in lower.split(['\n', ';', '&', '|']) {
-        let s = seg.trim();
-        if s.is_empty() || s.contains("--version") || s.contains(" -v") && s.split_whitespace().count() <= 2 {
-            continue;
-        }
-        let patterns: &[(&str, &str)] = &[
-            ("frida ", "frida instrumentation"),
-            ("frida-trace", "frida-trace instrumentation"),
-            ("frida-server", "frida-server execution"),
-            ("objection ", "objection runtime injection"),
-            ("cycript", "cycript injection"),
-            ("mitmproxy", "mitmproxy capture proxy"),
-            ("mitmdump", "mitmdump capture proxy"),
-            ("mitmweb", "mitmweb capture proxy"),
-            ("adb push", "adb push device write"),
-            ("adb install", "adb install device mutation"),
-            ("adb uninstall", "adb uninstall device mutation"),
-            ("adb remount", "adb remount system mutation"),
-            ("adb root", "adb root escalation"),
-        ];
-        for (pat, label) in patterns {
-            if s.starts_with(pat) || s.contains(&format!(" {pat}")) {
-                return Some(label);
-            }
-        }
-    }
-    None
 }
 
 pub struct ReverseHook {
@@ -440,31 +467,32 @@ pub struct ReverseHook {
 
 #[async_trait]
 impl Hooks for ReverseHook {
-    async fn prepare_request(&self, req: &mut TurnRequest, _messages: &[Message]) {
-        if !self.controller.is_active() {
-            return;
+    async fn on_user_message(&self, m: &mut Message) {
+        if self.controller.is_active() && !m.synthetic {
+            m.parts.push(Part::Text { text: self.controller.reminder() });
         }
-        if !req.tools.iter().any(|t| t.name == self.tool_spec.name) {
+    }
+
+    async fn prepare_request(&self, req: &mut TurnRequest, _messages: &[Message]) {
+        if self.controller.exposed.load(Ordering::Relaxed) && !req.tools.iter().any(|t| t.name == self.tool_spec.name) {
             req.tools.push(self.tool_spec.clone());
         }
-        // Inject state summary & playbook catalog in `req.tail` so `req.system`
-        // remains byte-stable and prompt caching stays intact.
-        req.tail.push(Message::user(self.controller.build_tail_reminder()).synthetic());
     }
 
     async fn before_tool(&self, call: &ToolCallView<'_>) -> ToolGate {
         if !self.controller.is_active() {
             return ToolGate::Allow;
         }
-        let (phase, has_gate) = {
+        let (phase, has_gate, tripped) = {
             let s = self.controller.state.lock().unwrap();
-            (s.phase, s.gate.is_some())
+            (s.phase, s.gate.is_some(), s.tripped_chains.iter().cloned().collect::<Vec<_>>())
         };
+        let cwd = &self.controller.cwd;
         if phase == ReversePhase::Intake || !has_gate {
             match call.name {
                 "write" | "edit" => {
                     let path = call.args.get("filePath").and_then(|v| v.as_str()).unwrap_or("");
-                    if !is_reverse_draft_path(path, &self.controller.cwd) {
+                    if !is_reverse_draft_path(path, cwd) {
                         return ToolGate::Block(
                             "Reverse Mode intake gate is not locked yet: writes are only allowed under `.bp/reverse/` or temp directories. Finish Step 0 read-only probes and call `reverse(action=\"set_gate\", ...)` first.".into(),
                         );
@@ -472,7 +500,7 @@ impl Hooks for ReverseHook {
                 }
                 "apply_patch" => {
                     let input = call.args.get("input").or_else(|| call.args.get("patch")).and_then(|v| v.as_str()).unwrap_or("");
-                    if !patch_only_changes_drafts(input, &self.controller.cwd) {
+                    if !patch_only_changes_drafts(input, cwd) {
                         return ToolGate::Block(
                             "Reverse Mode intake gate is not locked yet: patches may only touch `.bp/reverse/` or temp drafts until `reverse(action=\"set_gate\", ...)` is recorded.".into(),
                         );
@@ -480,13 +508,21 @@ impl Hooks for ReverseHook {
                 }
                 "bash" => {
                     let cmd = call.args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-                    if let Some(what) = blocked_pre_gate_bash(cmd) {
+                    if let Err(why) = crate::reverse_bash::read_only(cmd, cwd) {
                         return ToolGate::Block(format!(
-                            "Reverse Mode intake gate is not locked yet: `{what}` is blocked before `reverse(action=\"set_gate\", ...)` is completed and scope is confirmed."
+                            "Reverse Mode intake gate is not locked yet, so bash runs read-only probes only ({why}): ls, cat, file, strings, otool, readelf, grep/rg, find, ps, `adb devices`, `adb shell getprop`, `git log`, `<tool> --version`, output to /dev/null, `.bp/reverse/` or a temp dir. Lock the gate with `reverse(action=\"set_gate\", ...)` first, or ask the user."
                         ));
                     }
                 }
                 _ => {}
+            }
+        } else if call.name == "bash" && !tripped.is_empty() {
+            let cmd = call.args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(tool) = crate::reverse_bash::injection(cmd) {
+                return ToolGate::Block(format!(
+                    "The circuit breaker is tripped on [{}]: `{tool}` is refused after 3 failed dynamic attempts. Go back to static analysis, record the finding as E3 evidence and reset with `reverse(action=\"reset_attempt\", chain=..., evidence=<its id>, reason=...)`.",
+                    tripped.join(", ")
+                ));
             }
         }
         ToolGate::Allow
@@ -514,7 +550,7 @@ impl Tool for ReverseTool {
     }
 
     fn description(&self) -> String {
-        "Manage Reverse Mode state, Startup Gate, phased progression, graded evidence (E1-E4), 3-strike dynamic circuit breaker, and on-demand playbooks. Persists to `.bp/reverse/state.json` across compactions.".into()
+        "Manage Reverse Mode state, Startup Gate, phased progression, graded evidence (E1-E4), 3-strike dynamic circuit breaker, and on-demand playbooks. Persists to `.bp/reverse/state.json` across compactions. A tripped breaker refuses frida and kin until reset_attempt cites new E3 (static) evidence.".into()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -548,7 +584,8 @@ impl Tool for ReverseTool {
                 "risks": {"type": "string", "description": "set_gate: unknowns, risk controls, or user decisions needed"},
                 "next": {"type": "string", "description": "set_gate: next read-only action"},
                 "phase": {"type": "string", "description": "set_phase/playbooks: intake | recon | map | rebuild | verify | package | review"},
-                "reason": {"type": "string", "description": "set_phase (required on rollback) / reset_attempt (required static evidence reason)"},
+                "reason": {"type": "string", "description": "set_phase (required on rollback) / reset_attempt (what the new static evidence shows)"},
+                "evidence": {"type": "string", "description": "reset_attempt: id of an active E3 (static) evidence record added after the breaker tripped"},
                 "level": {"type": "string", "description": "add_evidence: E1 | E2 | E3 | E4"},
                 "summary": {"type": "string", "description": "add_evidence: observation + conclusion"},
                 "source": {"type": "string", "description": "add_evidence: command, file path, hash, or artifact reference"},
@@ -578,20 +615,17 @@ impl Tool for ReverseTool {
             "record_attempt" => self.exec_record_attempt(&args),
             "reset_attempt" => self.exec_reset_attempt(&args),
             "playbooks" => {
-                let cat = self.controller.catalog.lock().unwrap();
-                let list = cat.format_catalog(
-                    arg_opt_str(&args, "platform"),
-                    arg_opt_str(&args, "phase"),
-                    arg_opt_str(&args, "tag"),
-                );
-                ToolOutput::ok(list)
+                let cat = self.controller.catalog();
+                let Some(cat) = cat.as_ref() else { return ToolOutput::err("no playbook catalog") };
+                ToolOutput::ok(cat.format_catalog(arg_opt_str(&args, "platform"), arg_opt_str(&args, "phase"), arg_opt_str(&args, "tag")))
             }
             "playbook" => {
                 let id = match arg_str(&args, "id") {
                     Ok(i) => i.trim(),
                     Err(e) => return ToolOutput::err(e),
                 };
-                let cat = self.controller.catalog.lock().unwrap();
+                let cat = self.controller.catalog();
+                let Some(cat) = cat.as_ref() else { return ToolOutput::err("no playbook catalog") };
                 match cat.get(id) {
                     Some(pb) => match pb.read_body() {
                         Ok(body) => ToolOutput::ok(format!(
@@ -626,52 +660,16 @@ impl Tool for ReverseTool {
 
 impl ReverseTool {
     fn exec_set_gate(&self, args: &serde_json::Value) -> ToolOutput {
-        let req = |k: &str| -> Result<String, String> {
-            let v = arg_opt_str(args, k).map(str::trim).unwrap_or("");
-            if v.is_empty() {
-                Err(format!("set_gate requires non-empty `{k}` (use \"unknown\" if unobservable)"))
-            } else {
-                Ok(v.to_string())
+        const FIELDS: [&str; 10] = ["target", "platform", "version", "scope", "environment", "tools", "existing", "delivery", "risks", "next"];
+        let mut v: Vec<String> = Vec::with_capacity(FIELDS.len());
+        for k in FIELDS {
+            match arg_opt_str(args, k).map(str::trim).filter(|s| !s.is_empty()) {
+                Some(s) => v.push(s.to_string()),
+                None => return ToolOutput::err(format!("set_gate requires non-empty `{k}` (use \"unknown\" if unobservable)")),
             }
-        };
-        let gate = match (
-            req("target"),
-            req("platform"),
-            req("version"),
-            req("scope"),
-            req("environment"),
-            req("tools"),
-            req("existing"),
-            req("delivery"),
-            req("risks"),
-            req("next"),
-        ) {
-            (Ok(target), Ok(platform), Ok(version), Ok(scope), Ok(environment), Ok(tools), Ok(existing), Ok(delivery), Ok(risks), Ok(next)) => {
-                ReverseGate {
-                    target,
-                    platform: platform.to_ascii_lowercase(),
-                    version,
-                    scope,
-                    environment,
-                    tools,
-                    existing,
-                    delivery,
-                    risks,
-                    next,
-                    locked_at: Utc::now(),
-                }
-            }
-            (Err(e), _, _, _, _, _, _, _, _, _)
-            | (_, Err(e), _, _, _, _, _, _, _, _)
-            | (_, _, Err(e), _, _, _, _, _, _, _)
-            | (_, _, _, Err(e), _, _, _, _, _, _)
-            | (_, _, _, _, Err(e), _, _, _, _, _)
-            | (_, _, _, _, _, Err(e), _, _, _, _)
-            | (_, _, _, _, _, _, Err(e), _, _, _)
-            | (_, _, _, _, _, _, _, Err(e), _, _)
-            | (_, _, _, _, _, _, _, _, Err(e), _)
-            | (_, _, _, _, _, _, _, _, _, Err(e)) => return ToolOutput::err(e),
-        };
+        }
+        let [target, platform, version, scope, environment, tools, existing, delivery, risks, next]: [String; 10] = v.try_into().expect("ten fields");
+        let gate = ReverseGate { target, platform: platform.to_ascii_lowercase(), version, scope, environment, tools, existing, delivery, risks, next, locked_at: Utc::now() };
         let valid_platforms = ["web", "android", "ios", "macos", "miniapp", "binary", "unknown"];
         if !valid_platforms.contains(&gate.platform.as_str()) {
             return ToolOutput::err(format!(
@@ -682,9 +680,10 @@ impl ReverseTool {
         }
         let rendered = gate.render();
         let warn_scope = gate.scope.eq_ignore_ascii_case("unknown") || gate.platform == "unknown";
-        let mut s = self.controller.state.lock().unwrap();
-        s.gate = Some(gate);
-        if let Err(e) = self.controller.persist(&s) {
+        if let Err(e) = self.controller.update(|s| {
+            s.gate = Some(gate);
+            Ok(())
+        }) {
             return ToolOutput::err(e);
         }
         let note = if warn_scope {
@@ -706,52 +705,47 @@ impl ReverseTool {
             ));
         };
         let reason = arg_opt_str(args, "reason").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-        let mut s = self.controller.state.lock().unwrap();
-        let cur = s.phase;
-        if target == cur {
-            return ToolOutput::ok(format!("Already in phase `{}`.", cur.as_str()));
-        }
-        if target.ordinal() > cur.ordinal() {
-            if s.gate.is_none() {
-                return ToolOutput::err("Cannot leave `intake` before locking Startup Gate via `reverse(action=\"set_gate\", ...)`.");
+        let r = self.controller.update(|s| {
+            let cur = s.phase;
+            if target == cur {
+                return Ok(format!("Already in phase `{}`.", cur.as_str()));
             }
-            if target.ordinal() > cur.ordinal() + 1 {
-                return ToolOutput::err(format!(
-                    "Cannot skip phases (`{}` -> `{}`). Advance one stage at a time so exit criteria are verified.",
+            if target > cur {
+                if s.gate.is_none() {
+                    return Err("Cannot leave `intake` before locking Startup Gate via `reverse(action=\"set_gate\", ...)`.".into());
+                }
+                if target as usize > cur as usize + 1 {
+                    return Err(format!(
+                        "Cannot skip phases (`{}` -> `{}`). Advance one stage at a time so exit criteria are verified.",
+                        cur.as_str(),
+                        target.as_str()
+                    ));
+                }
+                if matches!(target, ReversePhase::Package | ReversePhase::Review) {
+                    let has_strong = s.evidence.iter().any(|e| e.status == EvidenceStatus::Active && matches!(e.level, EvidenceLevel::E1 | EvidenceLevel::E2));
+                    if !has_strong {
+                        return Err(format!(
+                            "Cannot advance to `{}` without at least one active E1 (runtime) or E2 (offline replay) evidence record.",
+                            target.as_str()
+                        ));
+                    }
+                }
+            } else if reason.is_none() {
+                return Err(format!(
+                    "Rolling back phase (`{}` -> `{}`) requires a non-empty `reason` explaining which hypothesis was disproved.",
                     cur.as_str(),
                     target.as_str()
                 ));
             }
-            if matches!(target, ReversePhase::Package | ReversePhase::Review) {
-                let has_strong = s.evidence.iter().any(|e| {
-                    e.status == EvidenceStatus::Active && matches!(e.level, EvidenceLevel::E1 | EvidenceLevel::E2)
-                });
-                if !has_strong {
-                    return ToolOutput::err(format!(
-                        "Cannot advance to `{}` without at least one active E1 (runtime) or E2 (offline replay) evidence record.",
-                        target.as_str()
-                    ));
-                }
-            }
-        } else if reason.is_none() {
-            return ToolOutput::err(format!(
-                "Rolling back phase (`{}` -> `{}`) requires a non-empty `reason` explaining which hypothesis was disproved.",
-                cur.as_str(),
-                target.as_str()
-            ));
-        }
-        s.phase = target;
-        s.phase_history.push(PhaseTransition {
-            from: cur,
-            to: target,
-            reason: reason.clone(),
-            at: Utc::now(),
+            s.phase = target;
+            s.phase_history.push(PhaseTransition { from: cur, to: target, reason: reason.clone(), at: Utc::now() });
+            let suffix = reason.as_ref().map(|r| format!(" (reason: {r})")).unwrap_or_default();
+            Ok(format!("Phase updated: `{}` -> `{}`{suffix}", cur.as_str(), target.as_str()))
         });
-        if let Err(e) = self.controller.persist(&s) {
-            return ToolOutput::err(e);
+        match r {
+            Ok(msg) => ToolOutput::ok(msg),
+            Err(e) => ToolOutput::err(e),
         }
-        let suffix = reason.map(|r| format!(" (reason: {r})")).unwrap_or_default();
-        ToolOutput::ok(format!("Phase updated: `{}` -> `{}`{suffix}", cur.as_str(), target.as_str()))
     }
 
     fn exec_add_evidence(&self, args: &serde_json::Value) -> ToolOutput {
@@ -771,22 +765,24 @@ impl ReverseTool {
             _ => return ToolOutput::err("add_evidence requires non-empty `source` (command, file path, or hash)"),
         };
         let note = arg_opt_str(args, "note").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-        let mut s = self.controller.state.lock().unwrap();
-        let id = format!("ev-{:03}", s.evidence.len() + 1);
-        s.evidence.push(EvidenceRecord {
-            id: id.clone(),
-            level,
-            summary: summary.clone(),
-            source: source.clone(),
-            status: EvidenceStatus::Active,
-            superseded_by: None,
-            note,
-            created_at: Utc::now(),
+        let r = self.controller.update(|s| {
+            let id = format!("ev-{:03}", s.evidence.len() + 1);
+            s.evidence.push(EvidenceRecord {
+                id: id.clone(),
+                level,
+                summary: summary.clone(),
+                source: source.clone(),
+                status: EvidenceStatus::Active,
+                superseded_by: None,
+                note,
+                created_at: Utc::now(),
+            });
+            Ok(id)
         });
-        if let Err(e) = self.controller.persist(&s) {
-            return ToolOutput::err(e);
+        match r {
+            Ok(id) => ToolOutput::ok(format!("Recorded {id} ({}): {summary} [{source}]", level.as_str())),
+            Err(e) => ToolOutput::err(e),
         }
-        ToolOutput::ok(format!("Recorded {id} ({}): {summary} [{source}]", level.as_str()))
     }
 
     fn exec_supersede_evidence(&self, args: &serde_json::Value) -> ToolOutput {
@@ -803,22 +799,21 @@ impl ReverseTool {
         };
         let by = arg_opt_str(args, "superseded_by").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         let note = arg_opt_str(args, "note").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-        let mut s = self.controller.state.lock().unwrap();
-        let Some(rec) = s.evidence.iter_mut().find(|e| e.id == id) else {
-            return ToolOutput::err(format!("No evidence record `{id}` found."));
-        };
-        rec.status = status;
-        rec.superseded_by = by.clone();
-        if note.is_some() {
-            rec.note = note;
+        let r = self.controller.update(|s| {
+            let Some(rec) = s.evidence.iter_mut().find(|e| e.id == id) else {
+                return Err(format!("No evidence record `{id}` found."));
+            };
+            rec.status = status;
+            rec.superseded_by = by.clone();
+            if note.is_some() {
+                rec.note = note;
+            }
+            Ok(())
+        });
+        match r {
+            Ok(()) => ToolOutput::ok(format!("Marked `{id}` as `{status_s}`{}", by.map(|b| format!(" (replaced by {b})")).unwrap_or_default())),
+            Err(e) => ToolOutput::err(e),
         }
-        if let Err(e) = self.controller.persist(&s) {
-            return ToolOutput::err(e);
-        }
-        ToolOutput::ok(format!(
-            "Marked `{id}` as `{status_s}`{}",
-            by.map(|b| format!(" (replaced by {b})")).unwrap_or_default()
-        ))
     }
 
     fn exec_record_attempt(&self, args: &serde_json::Value) -> ToolOutput {
@@ -830,33 +825,30 @@ impl ReverseTool {
             Ok(v) if v == "ok" || v == "fail" => v,
             _ => return ToolOutput::err("record_attempt `result` must be `ok` or `fail`"),
         };
-        let mut s = self.controller.state.lock().unwrap();
-        if result == "ok" {
-            s.attempts.insert(chain.clone(), 0);
-            s.tripped_chains.remove(&chain);
-            if let Err(e) = self.controller.persist(&s) {
-                return ToolOutput::err(e);
+        let r = self.controller.update(|s| {
+            if s.tripped_chains.contains(&chain) {
+                return Err(format!("The circuit breaker on `{chain}` is tripped: no dynamic attempts until `reset_attempt` cites new E3 (static) evidence."));
             }
-            return ToolOutput::ok(format!("Dynamic attempt on `{chain}` succeeded; consecutive failure count reset to 0."));
-        }
-        let count = s.attempts.entry(chain.clone()).or_insert(0);
-        *count += 1;
-        let cur = *count;
-        let tripped = cur >= MAX_DYNAMIC_FAILURES;
-        if tripped {
-            s.tripped_chains.insert(chain.clone());
-        }
-        if let Err(e) = self.controller.persist(&s) {
-            return ToolOutput::err(e);
-        }
-        if tripped {
-            ToolOutput::err(format!(
-                "CIRCUIT BREAKER TRIPPED on `{chain}` ({cur}/{MAX_DYNAMIC_FAILURES} consecutive dynamic failures). STOP layering hooks/patches; return to static analysis (call graph, maps, syscall/pc/lr) and call `reverse(action=\"reset_attempt\", chain=\"{chain}\", reason=\"...\")` only after new static findings."
-            ))
-        } else {
-            ToolOutput::ok(format!(
-                "Recorded dynamic failure {cur}/{MAX_DYNAMIC_FAILURES} on `{chain}`."
-            ))
+            if result == "ok" {
+                s.attempts.insert(chain.clone(), 0);
+                return Ok(None);
+            }
+            let count = s.attempts.entry(chain.clone()).or_insert(0);
+            *count += 1;
+            let cur = *count;
+            if cur >= MAX_DYNAMIC_FAILURES {
+                s.tripped_chains.insert(chain.clone());
+                s.tripped_at.insert(chain.clone(), Utc::now());
+            }
+            Ok(Some(cur))
+        });
+        match r {
+            Err(e) => ToolOutput::err(e),
+            Ok(None) => ToolOutput::ok(format!("Dynamic attempt on `{chain}` succeeded; consecutive failure count reset to 0.")),
+            Ok(Some(cur)) if cur >= MAX_DYNAMIC_FAILURES => ToolOutput::err(format!(
+                "CIRCUIT BREAKER TRIPPED on `{chain}` ({cur}/{MAX_DYNAMIC_FAILURES} consecutive dynamic failures). frida, objection and the like are refused now. Go back to static analysis (call graph, maps, syscall/pc/lr), record what you find as E3 evidence, then `reverse(action=\"reset_attempt\", chain=\"{chain}\", evidence=<its id>, reason=\"...\")`."
+            )),
+            Ok(Some(cur)) => ToolOutput::ok(format!("Recorded dynamic failure {cur}/{MAX_DYNAMIC_FAILURES} on `{chain}`.")),
         }
     }
 
@@ -867,15 +859,30 @@ impl ReverseTool {
         };
         let reason = match arg_str(args, "reason").map(str::trim) {
             Ok(v) if !v.is_empty() => v.to_string(),
-            _ => return ToolOutput::err("reset_attempt requires non-empty `reason` citing new static evidence"),
+            _ => return ToolOutput::err("reset_attempt requires non-empty `reason` saying what the new static evidence shows"),
         };
-        let mut s = self.controller.state.lock().unwrap();
-        s.attempts.insert(chain.clone(), 0);
-        s.tripped_chains.remove(&chain);
-        if let Err(e) = self.controller.persist(&s) {
-            return ToolOutput::err(e);
+        let evidence = arg_opt_str(args, "evidence").map(str::trim).unwrap_or("").to_string();
+        let r = self.controller.update(|s| {
+            if s.tripped_chains.contains(&chain) {
+                // Static evidence found since the trip, or the breaker stays.
+                let since = s.tripped_at.get(&chain).copied().unwrap_or(DateTime::<Utc>::MIN_UTC);
+                let fresh = s.evidence.iter().any(|e| e.id == evidence && e.status == EvidenceStatus::Active && e.level == EvidenceLevel::E3 && e.created_at > since);
+                if !fresh {
+                    return Err(format!(
+                        "reset_attempt on a tripped chain needs `evidence`: the id of an active E3 (static) record added after it tripped{}. Record the static finding with `add_evidence` first.",
+                        if evidence.is_empty() { String::new() } else { format!(" (`{evidence}` is not one)") }
+                    ));
+                }
+            }
+            s.attempts.insert(chain.clone(), 0);
+            s.tripped_chains.remove(&chain);
+            s.tripped_at.remove(&chain);
+            Ok(())
+        });
+        match r {
+            Ok(()) => ToolOutput::ok(format!("Circuit breaker reset for `{chain}` (new static evidence: {reason}).")),
+            Err(e) => ToolOutput::err(e),
         }
-        ToolOutput::ok(format!("Circuit breaker reset for `{chain}` (new static evidence: {reason})."))
     }
 
     fn exec_checklist(&self) -> ToolOutput {
@@ -1049,5 +1056,130 @@ mod tests {
         assert!(!pb.is_error && pb.text.contains("Ordered Native Gates"));
         let unknown = tool.execute(json!({"action": "playbook", "id": "android/nope"}), &c).await;
         assert!(unknown.is_error && unknown.text.contains("Closest matches:"));
+    }
+
+    async fn gate(tool: &ReverseTool, c: &ToolCtx) -> ToolOutput {
+        let args = json!({
+            "action": "set_gate", "target": "libdemo.so", "platform": "android", "version": "2.1",
+            "scope": "authorized lab sample", "environment": "arm64 device", "tools": "readelf",
+            "existing": "none", "delivery": "report", "risks": "anti-debug", "next": "check ELF sections"
+        });
+        tool.execute(args, c).await
+    }
+
+    async fn gate_of(hook: &ReverseHook, name: &str, args: serde_json::Value) -> ToolGate {
+        let msg = Message::assistant(vec![]);
+        hook.before_tool(&ToolCallView { id: "x", name, args: &args, message: &msg, part_index: 0 }).await
+    }
+
+    #[tokio::test]
+    async fn the_state_rides_on_user_messages_and_the_tool_list_stays_put() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = ReverseController::new(dir.path().to_path_buf(), false);
+        let tool = ReverseTool { controller: ctrl.clone() };
+        let hook = ReverseHook { controller: ctrl.clone(), tool_spec: tool.spec() };
+        let req = |step| TurnRequest { system: "s".into(), tools: vec![], model: bp_core::testkit::model("http://x"), thinking: None, step, tail: vec![] };
+
+        // Off: nothing added anywhere.
+        let mut r = req(1);
+        hook.prepare_request(&mut r, &[]).await;
+        assert!(r.tools.is_empty() && r.tail.is_empty());
+        let mut m = Message::user("hi");
+        hook.on_user_message(&mut m).await;
+        assert_eq!(m.parts.len(), 1);
+
+        // On: the tool joins the list, the state goes with the user message
+        // (the catalog once), never as a per-request tail.
+        ctrl.set_active(true);
+        let mut m = Message::user("start");
+        hook.on_user_message(&mut m).await;
+        let first = m.text();
+        assert!(first.contains("<reverse-mode-state>") && first.contains("core/gate-and-evidence"), "{first}");
+        let mut m2 = Message::user("next");
+        hook.on_user_message(&mut m2).await;
+        assert!(!m2.text().contains("core/gate-and-evidence"), "the catalog goes once");
+        for step in 1..3 {
+            let mut r = req(step);
+            hook.prepare_request(&mut r, &[]).await;
+            assert_eq!(r.tools.len(), 1);
+            assert!(r.tail.is_empty());
+        }
+
+        // Off again: the tool stays listed (removing it re-reads the session), the reminder stops.
+        ctrl.set_active(false);
+        let mut r = req(1);
+        hook.prepare_request(&mut r, &[]).await;
+        assert_eq!(r.tools.len(), 1);
+        let mut m3 = Message::user("bye");
+        hook.on_user_message(&mut m3).await;
+        assert_eq!(m3.parts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn before_the_gate_bash_reads_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = ReverseController::new(dir.path().to_path_buf(), true);
+        let tool = ReverseTool { controller: ctrl.clone() };
+        let hook = ReverseHook { controller: ctrl.clone(), tool_spec: tool.spec() };
+        for cmd in ["cat > client.py <<EOF\nx\nEOF", "adb -s emulator-5554 install x.apk", "bash -c \"frida -U -f com.x\"", "(frida -U -f com.x)"] {
+            assert!(matches!(gate_of(&hook, "bash", json!({"command": cmd})).await, ToolGate::Block(_)), "{cmd}");
+        }
+        for cmd in ["strings libapp.so | grep frida-server", "which mitmproxy", "file ./frida-server"] {
+            assert!(matches!(gate_of(&hook, "bash", json!({"command": cmd})).await, ToolGate::Allow), "{cmd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tripped_breaker_refuses_injection_until_new_static_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = ReverseController::new(dir.path().to_path_buf(), true);
+        let tool = ReverseTool { controller: ctrl.clone() };
+        let hook = ReverseHook { controller: ctrl.clone(), tool_spec: tool.spec() };
+        let c = ctx(dir.path());
+        assert!(!gate(&tool, &c).await.is_error);
+        assert!(!tool.execute(json!({"action": "set_phase", "phase": "recon"}), &c).await.is_error);
+        let old = tool.execute(json!({"action": "add_evidence", "level": "E3", "summary": "JNI_OnLoad registers natives", "source": "readelf"}), &c).await;
+        assert!(old.text.contains("ev-001"));
+        let frida = json!({"command": "timeout 30 frida -U -l hook4.js com.x"});
+        assert!(matches!(gate_of(&hook, "bash", frida.clone()).await, ToolGate::Allow));
+        for _ in 0..3 {
+            tool.execute(json!({"action": "record_attempt", "chain": "libdemo/init", "result": "fail"}), &c).await;
+        }
+        assert!(matches!(gate_of(&hook, "bash", frida.clone()).await, ToolGate::Block(_)), "tripped: frida is refused");
+        assert!(tool.execute(json!({"action": "record_attempt", "chain": "libdemo/init", "result": "ok"}), &c).await.is_error, "no attempts while tripped");
+        assert!(tool.execute(json!({"action": "reset_attempt", "chain": "libdemo/init", "reason": "retry"}), &c).await.is_error, "a reason alone does not reset");
+        assert!(tool.execute(json!({"action": "reset_attempt", "chain": "libdemo/init", "reason": "old", "evidence": "ev-001"}), &c).await.is_error, "evidence from before the trip does not count");
+        let new = tool.execute(json!({"action": "add_evidence", "level": "E3", "summary": "init checks TracerPid first", "source": "objdump -d"}), &c).await;
+        assert!(new.text.contains("ev-002"));
+        let reset = tool.execute(json!({"action": "reset_attempt", "chain": "libdemo/init", "reason": "TracerPid check", "evidence": "ev-002"}), &c).await;
+        assert!(!reset.is_error, "{}", reset.text);
+        assert!(matches!(gate_of(&hook, "bash", frida).await, ToolGate::Allow));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_state_file_is_never_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".bp/reverse")).unwrap();
+        let path = dir.path().join(".bp/reverse/state.json");
+        std::fs::write(&path, "{ truncated").unwrap();
+        let ctrl = ReverseController::new(dir.path().to_path_buf(), true);
+        let tool = ReverseTool { controller: ctrl.clone() };
+        assert!(ctrl.status_text().contains("not valid Reverse Mode state"));
+        let r = tool.execute(json!({"action": "add_evidence", "level": "E3", "summary": "x", "source": "y"}), &ctx(dir.path())).await;
+        assert!(r.is_error && r.text.contains("nothing was written over it"), "{}", r.text);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ truncated");
+    }
+
+    #[tokio::test]
+    async fn two_sessions_add_to_each_others_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = ReverseTool { controller: ReverseController::new(dir.path().to_path_buf(), true) };
+        let b = ReverseTool { controller: ReverseController::new(dir.path().to_path_buf(), true) };
+        let c = ctx(dir.path());
+        let ra = a.execute(json!({"action": "add_evidence", "level": "E3", "summary": "from a", "source": "a"}), &c).await;
+        let rb = b.execute(json!({"action": "add_evidence", "level": "E3", "summary": "from b", "source": "b"}), &c).await;
+        assert!(ra.text.contains("ev-001") && rb.text.contains("ev-002"), "{} / {}", ra.text, rb.text);
+        let s = load_state(dir.path()).unwrap().unwrap();
+        assert_eq!(s.evidence.iter().map(|e| e.summary.as_str()).collect::<Vec<_>>(), ["from a", "from b"]);
     }
 }

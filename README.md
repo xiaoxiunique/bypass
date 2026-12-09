@@ -38,7 +38,9 @@
 3. **Prompt Cache X-Ray (`/cache`) & byte-stable prefix reuse**
    - `/side`, `/ask`, live summaries, session titles, `fork` subagents, `/auto` supervisors, and in-place compaction all reuse the exact cached prefix.
    - **`/cache`** pinpoints the exact layer where a cache miss diverged (`system` line number, added/removed MCP tool, mutated message index, or TTL expiry) alongside dollar savings vs. waste.
-4. **Embeddable headless coding runtime in under 20 MB (`bp --rpc`)**
+4. **Reverse Mode for targets you are authorized to analyze (`bp --reverse`, `/reverse`)**
+   - For security audits, interoperability and debugging your own clients: a Startup Gate (target, scope, tools, delivery) before any deliverable is written or anything but a read-only probe runs, graded evidence (E1 runtime … E4 guess), a circuit breaker that stops dynamic hooking after three failures until new static evidence is found, and on-demand playbooks for web, Android, iOS, macOS and mini-programs. Enforced by hooks, shared with subagents, kept across compaction. See [docs/REVERSE_MODE_SOP.md](docs/REVERSE_MODE_SOP.md).
+5. **Embeddable headless coding runtime in under 20 MB (`bp --rpc`)**
    - Model-agnostic (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages) over a clean JSONL stdio protocol with zero-dependency [Python](examples/rpc/python_client.py) and [TypeScript](examples/rpc/ts_client.ts) examples — see [docs/RPC.md](docs/RPC.md).
 
 ## Benchmarks
@@ -162,6 +164,7 @@ bp --rpc                                                # JSONL stdio runtime fo
 | `/cache` · `/budget [usd\|off]` · `/status` | Prompt Cache X-Ray divergence report, hard USD spend cap, token/cost breakdown |
 | `/compact` · `/export [file]` | In-place cached compaction and Markdown export |
 | `/plan` · `/build` · `/review` · `/oracle` | Plan mode, read-only diff review, stronger-model second opinion |
+| `/reverse [on\|off\|status\|pack]` | Reverse Mode: Startup Gate, graded evidence, circuit breaker, playbooks |
 | `/mcp` · `/agents` · `/ps` · `/tui` | Toggle MCP servers, manage background subagents/terminals, configure TUI |
 | `/init` · `/features` · `/memory` | Generate `AGENTS.md`, index project features, inspect per-project memory |
 

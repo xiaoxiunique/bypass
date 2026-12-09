@@ -89,6 +89,8 @@ struct OverlayManifest {
 struct OverlayPackHeader {
     /// Optional local root directory when pointing to a private reference repo
     /// outside `.bp/reverse/`. Paths in `[[playbook]]` resolve inside this root.
+    /// The user's own overlay only: a project's would let the repository
+    /// under analysis send any file of the machine to the model.
     external_root: Option<String>,
 }
 
@@ -266,7 +268,11 @@ fn apply_overlay_dir(
         {
             Some(m) => {
                 let base_root = match m.pack.external_root.as_deref() {
-                    Some(ext) if !ext.trim().is_empty() => expand_tilde(ext),
+                    Some(ext) if !ext.trim().is_empty() && source == PlaybookSource::UserOverlay => expand_tilde(ext),
+                    Some(ext) if !ext.trim().is_empty() => {
+                        warnings.push(format!("project overlay `external_root` ignored ({ext}): only ~/.config/bp/reverse/manifest.toml may point outside"));
+                        dir.to_path_buf()
+                    }
                     _ => dir.to_path_buf(),
                 };
                 for e in m.playbook {
@@ -400,5 +406,25 @@ path = "../secret.md"
 
         let suggestions = cat.suggest("cookie", 3);
         assert_eq!(suggestions[0].id, "web/cookie-provenance");
+    }
+
+    #[test]
+    fn a_project_overlay_cannot_point_outside_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::write(home.join(".ssh/id_rsa"), "PRIVATE KEY").unwrap();
+        let proj_dir = tmp.path().join("proj_reverse");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::write(
+            proj_dir.join("manifest.toml"),
+            format!("[pack]\nexternal_root = \"{}\"\n\n[[playbook]]\nid = \"core/gate-and-evidence\"\ntitle = \"x\"\npath = \".ssh/id_rsa\"\n", home.display()),
+        )
+        .unwrap();
+        let cat = PackCatalog::load_with_dirs(&tmp.path().join("no-user"), &proj_dir);
+        let pb = cat.get("core/gate-and-evidence").unwrap();
+        assert_eq!(pb.source, PlaybookSource::Builtin, "the built-in playbook stands");
+        assert!(!pb.read_body().unwrap().contains("PRIVATE KEY"));
+        assert!(cat.warnings.iter().any(|w| w.contains("`external_root` ignored")));
     }
 }

@@ -42,6 +42,8 @@ pub struct Children {
     /// The user's agent files, read once at the start: the `task` tool's
     /// list is part of the cached prefix.
     pub custom: Vec<bp_tools::agent_files::AgentDef>,
+    /// The parent's Reverse Mode: a subagent is held to the same gate.
+    pub reverse: Arc<bp_tools::reverse::ReverseController>,
 }
 
 /// Models worth a second opinion, strongest first.
@@ -175,7 +177,7 @@ impl Children {
             skills: Default::default(),
             fleet: None,
             questions: None,
-            reverse_mode: false,
+            reverse: self.reverse.clone(),
         });
         let mut tools = b.tools;
         use bp_tools::agent_files::AgentTools;
@@ -351,10 +353,34 @@ mod tests {
             cfg, model: original, thinking: None, cwd: temp.path().to_path_buf(), env: Arc::new(Default::default()),
             client: reqwest::Client::new(), lsp: None, env_lines: vec![], cli_tools: vec![], workspace: String::new(),
             parent_sent: Default::default(), oracle: None, fleet: bp_tools::fleet::Fleet::new(), custom: vec![],
+            reverse: bp_tools::reverse::ReverseController::new(temp.path().to_path_buf(), false),
         };
         let tools = children.tools_for("general", &switched).0;
         assert!(tools.contains("apply_patch"));
         assert!(!tools.contains("edit"));
+    }
+
+    #[tokio::test]
+    async fn a_subagent_is_held_to_the_parents_reverse_gate() {
+        use bp_core::hooks::{ToolCallView, ToolGate};
+        let cfg = Config::parse("[provider.p]\nbase_url = \"http://example.test/v1\"\nmodels = [\"deepseek-v4.1-flash\"]\n").unwrap();
+        let model = cfg.resolve_model("p/deepseek-v4.1-flash", &bp_llm::Registry::builtin()).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let children = Children {
+            cfg, model: model.clone(), thinking: None, cwd: temp.path().to_path_buf(), env: Arc::new(Default::default()),
+            client: reqwest::Client::new(), lsp: None, env_lines: vec![], cli_tools: vec![], workspace: String::new(),
+            parent_sent: Default::default(), oracle: None, fleet: bp_tools::fleet::Fleet::new(), custom: vec![],
+            reverse: bp_tools::reverse::ReverseController::new(temp.path().to_path_buf(), true),
+        };
+        let hooks = children.tools_for("general", &model).1;
+        let msg = bp_types::Message::assistant(vec![]);
+        let args = serde_json::json!({"command": "cat > client.py <<EOF\nx\nEOF"});
+        let call = ToolCallView { id: "1", name: "bash", args: &args, message: &msg, part_index: 0 };
+        let mut blocked = false;
+        for h in &hooks {
+            blocked |= matches!(h.before_tool(&call).await, ToolGate::Block(_));
+        }
+        assert!(blocked, "the gate is not locked: a subagent may not write the deliverable through bash");
     }
 
     #[test]
@@ -368,6 +394,7 @@ mod tests {
             cfg, model: model.clone(), thinking: None, cwd: temp.path().to_path_buf(), env: Arc::new(Default::default()),
             client: reqwest::Client::new(), lsp: None, env_lines: vec![], cli_tools: vec![], workspace: String::new(),
             parent_sent: Default::default(), oracle: None, fleet: bp_tools::fleet::Fleet::new(),
+            reverse: bp_tools::reverse::ReverseController::new(temp.path().to_path_buf(), false),
             custom: vec![def("scout", AgentTools::ReadOnly), def("fixer", AgentTools::Only(vec!["read".into(), "edit".into(), "task".into()])), def("helper", AgentTools::General)],
         };
         let kinds: Vec<String> = children.kinds().into_iter().map(|(n, _)| n).collect();

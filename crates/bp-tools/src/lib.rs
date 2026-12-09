@@ -17,6 +17,7 @@ pub mod patch;
 pub mod profile;
 pub mod replace;
 pub mod reverse;
+mod reverse_bash;
 pub mod reverse_pack;
 pub mod schedule;
 pub mod search;
@@ -67,8 +68,9 @@ pub struct BuiltinOptions {
     pub fleet: Option<Arc<fleet::Fleet>>,
     /// Offers `question` when a UI is attached.
     pub questions: Option<Arc<agents::Questions>>,
-    /// Start with Reverse Mode active (zero overhead / hidden when false).
-    pub reverse_mode: bool,
+    /// The session's Reverse Mode, shared with its subagents so the gate
+    /// holds for them too.
+    pub reverse: Arc<reverse::ReverseController>,
 }
 
 /// The default tool set (OpenCode's, minus what bp does not have yet) and
@@ -124,7 +126,7 @@ pub fn builtins(o: BuiltinOptions) -> Builtins {
     let has_task = tools.contains("task");
     smart::sweep_truncations(&o.truncate_dir);
     let modes = Arc::new(mode::Modes::default());
-    let reverse_ctrl = reverse::ReverseController::new(o.cwd.clone(), o.reverse_mode);
+    let reverse_ctrl = o.reverse;
     let reverse_tool = Arc::new(reverse::ReverseTool { controller: reverse_ctrl.clone() });
     let reverse_spec = reverse_tool.spec();
     tools.add_hidden(reverse_tool);

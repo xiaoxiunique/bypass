@@ -48,6 +48,20 @@ pub enum Hunk {
 
 /// The patch's file operations. A shell heredoc around the envelope
 /// (`apply_patch <<'EOF'` … `EOF`) is tolerated.
+/// The files a patch touches (added, updated, deleted, moved to), for the
+/// hooks that let a patch through only inside some folder.
+pub fn touched_paths(input: &str) -> Vec<&str> {
+    let mut paths = Vec::new();
+    for line in input.lines() {
+        for prefix in ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "] {
+            if let Some(path) = line.strip_prefix(prefix) {
+                paths.push(path.trim());
+            }
+        }
+    }
+    paths
+}
+
 pub fn parse(input: &str) -> Result<Vec<Hunk>, String> {
     let lines: Vec<&str> = input.lines().collect();
     let begin = lines.iter().position(|l| l.trim() == "*** Begin Patch").ok_or("The patch must start with '*** Begin Patch'")?;

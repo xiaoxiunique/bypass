@@ -20,6 +20,8 @@ Full reference for `bp`'s CLI, TUI, providers, tools, parallel work, autonomous 
 bp                         # interactive TUI in the current directory
 bp --worktree [name]       # run in an isolated git worktree under ~/.bp/worktrees/
 bp --max-cost 2.0          # enforce a hard USD spend cap for this session
+bp --reverse               # start in Reverse Mode (docs/REVERSE_MODE_SOP.md)
+bp reverse pack status|list [--platform …] [--phase …] [--tag …]   # the playbook pack and local overlays
 bp -c                      # continue this directory's latest session
 bp --resume <id|keyword>   # a session by id, id prefix or title keyword
 bp --model provider/model  # pick the model for this run
@@ -73,6 +75,7 @@ The leading slash is optional: a line starting with a command name opens the men
 | `/status` | Model, mode, context usage, speed, cache hit rate, estimated cost at list prices |
 | `/cache` | Prompt Cache X-Ray: hit rate, savings vs. miss cost, and exact byte-level prefix divergence |
 | `/budget [usd\|off]` | View, set, or clear the hard USD spend cap for this session |
+| `/reverse [on\|off\|status\|pack]` | Reverse Mode for authorized targets: before the Startup Gate is locked, files are written only under `.bp/reverse/` or a temp dir and bash runs read-only probes; graded evidence and a 3-strike breaker on dynamic hooking; state in `.bp/reverse/state.json`. `on` mid-session adds the `reverse` tool once (one full re-read); see docs/REVERSE_MODE_SOP.md |
 | `/compact` | Summarize the conversation to free context |
 | `/export [file]` | Save session as Markdown (`bp-<id>.md` by default); works mid-turn |
 | `/undo` · `/redo` | Revert or reapply the last turn's file changes |

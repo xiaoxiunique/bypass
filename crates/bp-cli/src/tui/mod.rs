@@ -727,7 +727,7 @@ fn replay(app: &mut App, msgs: &[bp_types::Message]) {
                     .collect();
                 app.on_event(AgentEvent::UserMessage {
                     client_id: None,
-                    text: m.text(),
+                    text: without_reminders(&m.text()),
                     images,
                 })
             }
@@ -768,8 +768,33 @@ fn replay(app: &mut App, msgs: &[bp_types::Message]) {
     }
 }
 
+/// A user message as the user typed it: the `<system-reminder>` blocks bp
+/// stores with it (Reverse Mode's state) are for the model.
+fn without_reminders(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("<system-reminder>") {
+        out.push_str(&rest[..i]);
+        match rest[i..].find("</system-reminder>") {
+            Some(j) => rest = &rest[i + j + "</system-reminder>".len()..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out.trim_end().to_string()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_resumed_user_message_shows_without_bp_reminders() {
+        let t = "fix it\n<system-reminder>\n<reverse-mode-state>\nphase\n</reverse-mode-state>\n</system-reminder>";
+        assert_eq!(super::without_reminders(t), "fix it");
+    }
+
     use super::*;
     use bp_core::config::CompactionConfig;
 
