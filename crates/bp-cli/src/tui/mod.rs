@@ -315,6 +315,10 @@ async fn run_session(opts: &setup::SetupOptions) -> Result<Exit> {
     app.prefs = prefs;
     app.children = Some(built.children.clone());
     app.budget = Some(built.budget.clone());
+    app.reverse = Some(built.reverse.clone());
+    if built.reverse.is_active() {
+        app.notice(format!("◈ {}", built.reverse.status_text()));
+    }
     let summarizer = crate::summary::spawn(h.clone(), app.summary.clone());
     let user_turns = resumed_items
         .iter()

@@ -16,6 +16,8 @@ pub mod mode;
 pub mod patch;
 pub mod profile;
 pub mod replace;
+pub mod reverse;
+pub mod reverse_pack;
 pub mod schedule;
 pub mod search;
 pub mod skills;
@@ -33,6 +35,7 @@ pub struct Builtins {
     pub tools: ToolRegistry,
     pub hooks: Vec<Arc<dyn Hooks>>,
     pub modes: Arc<mode::Modes>,
+    pub reverse: Arc<reverse::ReverseController>,
     pub todos: Arc<agents::Todos>,
     pub seen: Arc<fs_tools::Seen>,
     pub locks: Arc<fs_tools::FileLocks>,
@@ -64,6 +67,8 @@ pub struct BuiltinOptions {
     pub fleet: Option<Arc<fleet::Fleet>>,
     /// Offers `question` when a UI is attached.
     pub questions: Option<Arc<agents::Questions>>,
+    /// Start with Reverse Mode active (zero overhead / hidden when false).
+    pub reverse_mode: bool,
 }
 
 /// The default tool set (OpenCode's, minus what bp does not have yet) and
@@ -119,14 +124,19 @@ pub fn builtins(o: BuiltinOptions) -> Builtins {
     let has_task = tools.contains("task");
     smart::sweep_truncations(&o.truncate_dir);
     let modes = Arc::new(mode::Modes::default());
+    let reverse_ctrl = reverse::ReverseController::new(o.cwd.clone(), o.reverse_mode);
+    let reverse_tool = Arc::new(reverse::ReverseTool { controller: reverse_ctrl.clone() });
+    let reverse_spec = reverse_tool.spec();
+    tools.add_hidden(reverse_tool);
     let hooks: Vec<Arc<dyn Hooks>> = vec![
         Arc::new(images::FrozenImages { dir: bp_core::config::state_dir().join("images") }),
         Arc::new(mode::ModeHooks { modes: modes.clone(), cwd: o.cwd }),
+        Arc::new(reverse::ReverseHook { controller: reverse_ctrl.clone(), tool_spec: reverse_spec }),
         Arc::new(smart::Truncation { dir: o.truncate_dir, has_task_tool: has_task }),
         Arc::new(smart::DoomLoop::new(o.doom_loop_threshold)),
         Arc::new(smart::Repair),
         Arc::new(smart::MaxSteps { max: o.max_steps }),
         Arc::new(smart::Trace),
     ];
-    Builtins { tools, hooks, modes, todos, seen, locks }
+    Builtins { tools, hooks, modes, reverse: reverse_ctrl, todos, seen, locks }
 }

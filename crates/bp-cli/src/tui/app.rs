@@ -283,6 +283,8 @@ pub struct App {
     pub children: Option<std::sync::Arc<crate::child::Children>>,
     /// Hard USD budget guardrail (`--max-cost` / `/budget`).
     pub budget: Option<std::sync::Arc<bp_core::budget::Budget>>,
+    /// Reverse Mode controller (`--reverse` / `/reverse`).
+    pub reverse: Option<std::sync::Arc<bp_tools::reverse::ReverseController>>,
     /// `/tui`: the highlighted row of the settings panel, while it is open.
     pub settings_sel: Option<usize>,
     /// `/tui` and `/mcp`: switches made with Space, applied on Enter (row
@@ -1054,6 +1056,7 @@ impl App {
             last_job_poll: None,
             children: None,
             budget: None,
+            reverse: None,
             pending: Default::default(),
             prefs: Default::default(),
             fleet: None,
@@ -1671,6 +1674,7 @@ impl App {
                 | "goal"
                 | "budget"
                 | "cache"
+                | "reverse"
                 | "auto"
                 | "summary"
                 | "side"
@@ -1722,6 +1726,7 @@ impl App {
             "goal" => self.goal_command(&arg),
             "budget" => self.budget_command(&arg),
             "cache" => self.notice(self.cache.xray()),
+            "reverse" => self.reverse_command(&arg),
             "auto" => self.auto_command(&arg),
             "side" | "btw" => self.side_command(&arg),
             "ps" => self.ps(),
@@ -2568,6 +2573,25 @@ impl App {
                 std::path::Path::new(&cwd),
                 question.trim(),
             ));
+        }
+    }
+
+    fn reverse_command(&mut self, arg: &str) {
+        let Some(rev) = self.reverse.clone() else {
+            return self.notice("Reverse Mode controller is unavailable in this session.");
+        };
+        match arg.trim() {
+            "" | "status" => self.notice(rev.status_text()),
+            "on" => {
+                rev.set_active(true);
+                self.notice(format!("◈ Reverse Mode enabled.\n{}", rev.status_text()));
+            }
+            "off" => {
+                rev.set_active(false);
+                self.notice("◈ Reverse Mode disabled (state remains saved in .bp/reverse/state.json).");
+            }
+            "pack" => self.notice(rev.pack_status()),
+            other => self.notice(format!("Usage: /reverse [on|off|status|pack] (got `{other}`)")),
         }
     }
 
@@ -4229,7 +4253,7 @@ fn export_to(id: &str, cwd: &std::path::Path, file: &str) -> anyhow::Result<std:
 pub const SUMMARY_ROWS: usize = 10;
 
 const KNOWN: &[&str] = &[
-    "loop", "tui", "oracle", "memory", "ps", "kill", "side", "btw", "ask", "summary", "auto",
+    "loop", "reverse", "tui", "oracle", "memory", "ps", "kill", "side", "btw", "ask", "summary", "auto",
     "agents", "agent", "mcp", "goal", "budget", "cache", "help", "quit", "exit", "plan", "build", "undo", "redo",
     "compact", "model", "thinking", "clear", "status", "sessions", "new", "resume", "rename",
     "export",
@@ -4444,6 +4468,12 @@ fn arg_choices(cmd: &str) -> &'static [(&'static str, &'static str)] {
         ],
         "goal" => &[("clear", "drop the goal"), ("--verify", "deterministic shell command check")],
         "budget" => &[("off", "remove USD spend cap")],
+        "reverse" => &[
+            ("on", "enable Reverse Mode (Startup Gate + evidence + playbooks)"),
+            ("off", "disable Reverse Mode"),
+            ("status", "show current gate, phase, evidence, and circuit breaker"),
+            ("pack", "show built-in and local overlay playbook pack status"),
+        ],
         "summary" => &[("on", "show what the agent is doing"), ("off", "hide it")],
         "kill" => &[("all", "stop every background terminal")],
         "loop" => &[
@@ -4496,6 +4526,11 @@ pub const COMMANDS: &[Command] = &[
         name: "loop",
         arg: Some("[--quiet|--persist] [interval|\"cron\"] <prompt>|pause|resume|run|stop"),
         about: "repeat a prompt or /command on a schedule, self-paced, or isolated quiet check",
+    },
+    Command {
+        name: "reverse",
+        arg: Some("[on|off|status|pack]"),
+        about: "toggle Reverse Mode (Startup Gate, E1-E4 evidence, 3-strike breaker, playbooks)",
     },
     Command {
         name: "auto",

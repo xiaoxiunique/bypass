@@ -1,0 +1,100 @@
+[pack]
+name = "reverse"
+version = "1"
+min_bp = "0.1.0"
+
+[[playbook]]
+id = "core/gate-and-evidence"
+platform = "all"
+phase = "intake"
+title = "Startup gate, evidence grading, and circuit breaker"
+path = "core/gate-and-evidence.md"
+tags = ["gate", "evidence", "intake", "circuit-breaker"]
+
+[[playbook]]
+id = "web/startup"
+platform = "web"
+phase = "recon"
+title = "Web startup and traffic triage"
+path = "web/startup.md"
+tags = ["web", "traffic", "triage", "api"]
+
+[[playbook]]
+id = "web/cookie-provenance"
+platform = "web"
+phase = "map"
+title = "Cookie, token, and dynamic state provenance"
+path = "web/cookie-provenance.md"
+tags = ["web", "cookie", "token", "sign", "state"]
+
+[[playbook]]
+id = "web/verifier-replay"
+platform = "web"
+phase = "verify"
+title = "Offline protocol replay and verification"
+path = "web/verifier-replay.md"
+tags = ["web", "replay", "verify", "pagination"]
+
+[[playbook]]
+id = "web/delivery-gate"
+platform = "web"
+phase = "package"
+title = "Web pure-protocol delivery gate"
+path = "web/delivery-gate.md"
+tags = ["web", "delivery", "packaging", "boundary"]
+
+[[playbook]]
+id = "android/native-gates"
+platform = "android"
+phase = "recon"
+title = "Android Native loading, packing, and crash gates"
+path = "android/native-gates.md"
+tags = ["android", "native", "so", "dump", "crash"]
+
+[[playbook]]
+id = "android/metadata-contract"
+platform = "android"
+phase = "intake"
+title = "Android device, tool version, and metadata contract"
+path = "android/metadata-contract.md"
+tags = ["android", "frida", "device", "metadata"]
+
+[[playbook]]
+id = "ios/trigger-path"
+platform = "ios"
+phase = "recon"
+title = "iOS binary inspection and runtime trigger path"
+path = "ios/trigger-path.md"
+tags = ["ios", "ipa", "objc", "swift", "hook"]
+
+[[playbook]]
+id = "ios/auth-replay"
+platform = "ios"
+phase = "verify"
+title = "iOS authentication separation and offline replay"
+path = "ios/auth-replay.md"
+tags = ["ios", "auth", "keychain", "replay"]
+
+[[playbook]]
+id = "macos/form-triage"
+platform = "macos"
+phase = "recon"
+title = "macOS bundle form triage and binary classification"
+path = "macos/form-triage.md"
+tags = ["macos", "app", "macho", "triage"]
+
+[[playbook]]
+id = "macos/electron"
+platform = "macos"
+phase = "map"
+title = "Electron asar unpacking, IPC, and network layer"
+path = "macos/electron.md"
+tags = ["macos", "electron", "asar", "ipc"]
+
+[[playbook]]
+id = "miniapp/extract"
+platform = "miniapp"
+phase = "recon"
+title = "Miniapp package extraction and backend boundary check"
+path = "miniapp/extract.md"
+tags = ["miniapp", "extract", "cloud", "auth"]

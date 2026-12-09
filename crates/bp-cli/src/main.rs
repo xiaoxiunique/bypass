@@ -86,6 +86,35 @@ enum Cmd {
         #[command(subcommand)]
         cmd: SchedCmd,
     },
+    /// Reverse Mode playbook pack inspection (`bp reverse pack status|list`)
+    Reverse {
+        #[command(subcommand)]
+        cmd: ReverseCmd,
+    },
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum ReverseCmd {
+    /// Inspect built-in and local overlay playbook packs
+    Pack {
+        #[command(subcommand)]
+        cmd: ReversePackCmd,
+    },
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum ReversePackCmd {
+    /// Show pack version, playbook counts, and active local overlays
+    Status,
+    /// List available playbooks (filtered optionally by platform, phase, or tag)
+    List {
+        #[arg(long)]
+        platform: Option<String>,
+        #[arg(long)]
+        phase: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+    },
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -227,6 +256,9 @@ struct Cli {
     /// Run in an isolated git worktree under ~/.bp/worktrees/ (optional branch suffix).
     #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
     worktree: Option<String>,
+    /// Enable Reverse Mode (Startup Gate, graded evidence, circuit breaker, on-demand playbooks).
+    #[arg(long)]
+    reverse: bool,
     /// Tag recorded in the session header (cron:<id>, wakeup:<id>).
     #[arg(long, hide = true)]
     origin: Option<String>,
@@ -285,7 +317,8 @@ fn run_cmd(cmd: Cmd) -> Result<i32> {
         | Cmd::Config
         | Cmd::Prompt { .. }
         | Cmd::Login { .. }
-        | Cmd::Logout { .. } => unreachable!("handled in subcommand"),
+        | Cmd::Logout { .. }
+        | Cmd::Reverse { .. } => unreachable!("handled in subcommand"),
         Cmd::Sessions(args) => match args.action {
             None => sessions::cmd_sessions_list(args.all, args.n)?,
             Some(SessionsAction::Search { query, all, n }) => {
@@ -501,6 +534,28 @@ async fn subcommand(cmd: Cmd) -> Result<i32> {
                 );
             }
         },
+        Cmd::Reverse { cmd } => match cmd {
+            ReverseCmd::Pack { cmd } => {
+                let cwd = std::env::current_dir()?;
+                let cat = bp_tools::reverse_pack::PackCatalog::load(&cwd);
+                match cmd {
+                    ReversePackCmd::Status => {
+                        println!("{}", cat.status_summary());
+                        if !cat.warnings.is_empty() {
+                            for w in &cat.warnings {
+                                eprintln!("warning: {w}");
+                            }
+                        }
+                    }
+                    ReversePackCmd::List { platform, phase, tag } => {
+                        println!(
+                            "{}",
+                            cat.format_catalog(platform.as_deref(), phase.as_deref(), tag.as_deref())
+                        );
+                    }
+                }
+            }
+        },
     }
     Ok(0)
 }
@@ -571,6 +626,7 @@ async fn run(cli: Cli) -> Result<i32> {
         interactive: cli.prompt.is_none() && !cli.rpc,
         ask_user: cli.rpc,
         read_only: false,
+        reverse_mode: cli.reverse,
     };
     let code = if cli.rpc {
         let built = setup::build(&opts)?;

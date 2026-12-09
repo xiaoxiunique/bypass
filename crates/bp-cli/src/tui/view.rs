@@ -1891,7 +1891,13 @@ fn status(f: &mut Frame, app: &App, area: Rect) {
         0 => String::new(),
         n => format!(" · ⧉ {n} bg"),
     };
-    let bg = format!("{bg}{}", super::loops::status_badge(&app.loops, chrono::Utc::now()));
+    let rev = app
+        .reverse
+        .as_ref()
+        .and_then(|r| r.badge())
+        .map(|b| format!(" · {b}"))
+        .unwrap_or_default();
+    let bg = format!("{bg}{}{rev}", super::loops::status_badge(&app.loops, chrono::Utc::now()));
     let speed = app
         .speed
         .short()

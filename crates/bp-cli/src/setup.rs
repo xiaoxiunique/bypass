@@ -35,6 +35,8 @@ pub struct SetupOptions {
     /// it, no MCP server, hook or snapshot starts. For asking a closed
     /// session (`/ask`).
     pub read_only: bool,
+    /// Start in Reverse Mode (`--reverse`).
+    pub reverse_mode: bool,
 }
 
 pub struct Built {
@@ -48,6 +50,7 @@ pub struct Built {
     pub unanswered: Option<bp_core::PendingInput>,
     pub lsp: Option<Arc<bp_tools::lsp::Lsp>>,
     pub modes: Arc<bp_tools::mode::Modes>,
+    pub reverse: Arc<bp_tools::reverse::ReverseController>,
     pub questions: Option<Arc<bp_tools::agents::Questions>>,
     pub mcp: Arc<bp_tools::mcp::Mcp>,
     /// Background subagents: attach a delivery, show them, stop them at exit.
@@ -349,7 +352,9 @@ pub fn build(o: &SetupOptions) -> Result<Built> {
         fleet: Some(fleet.clone()),
         skills: skills.clone(),
         questions: questions.clone(),
+        reverse_mode: o.reverse_mode,
     });
+    let reverse = builtins.reverse.clone();
     let mut tools = builtins.tools;
     // `mcp_all_on`: every server starts, whatever its own `enabled` says.
     let mut servers = cfg.mcp.clone();
@@ -434,5 +439,5 @@ pub fn build(o: &SetupOptions) -> Result<Built> {
     if let Some(q) = &questions {
         q.attach(agent.handle().events.clone());
     }
-    Ok(Built { agent, lifecycle, session_path, resumed, restored_pending, unanswered, lsp, modes, questions, mcp, fleet, skills, children, budget })
+    Ok(Built { agent, lifecycle, session_path, resumed, restored_pending, unanswered, lsp, modes, reverse, questions, mcp, fleet, skills, children, budget })
 }

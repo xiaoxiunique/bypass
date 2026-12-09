@@ -175,6 +175,7 @@ impl Children {
             skills: Default::default(),
             fleet: None,
             questions: None,
+            reverse_mode: false,
         });
         let mut tools = b.tools;
         use bp_tools::agent_files::AgentTools;
