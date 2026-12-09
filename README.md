@@ -74,9 +74,21 @@ Before doing anything, bp installs as one 18 MB binary (others: 173–312 MB), s
 
 ## Quick Start
 
-### 1. Build & Install
+### 1. Install
 
-Requires Rust (edition 2021):
+**Homebrew (macOS & Linux):**
+
+```sh
+brew install xiaoxiunique/tap/bp
+```
+
+**Shell installer (pre-built binary, SHA-256 verified, no Rust needed):**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/xiaoxiunique/bypass/main/scripts/install.sh | sh
+```
+
+**Build from source (requires Rust, edition 2021):**
 
 ```sh
 git clone https://github.com/xiaoxiunique/bypass.git
