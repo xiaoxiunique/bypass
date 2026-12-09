@@ -59,8 +59,8 @@ jobs:
       - name: Render Homebrew Formula
         run: |
           chmod +x scripts/render-formula.sh
-          ./scripts/render-formula.sh "${GITHUB_REF_NAME}" dist "${GITHUB_REPOSITORY}" > dist/bp.rb
-          ruby -c dist/bp.rb
+          ./scripts/render-formula.sh "${GITHUB_REF_NAME}" dist "${GITHUB_REPOSITORY}" > dist/bypass.rb
+          ruby -c dist/bypass.rb
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
@@ -68,7 +68,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: homebrew-formula
-          path: dist/bp.rb
+          path: dist/bypass.rb
 
   homebrew:
     needs: publish
@@ -84,7 +84,7 @@ jobs:
             echo "enabled=true" >> "${GITHUB_OUTPUT}"
           else
             echo "enabled=false" >> "${GITHUB_OUTPUT}"
-            echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping automatic push to ${TAP_REPO}. Download bp.rb from the GitHub Release or set the secret."
+            echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping automatic push to ${TAP_REPO}. Download bypass.rb from the GitHub Release or set the secret."
           fi
       - uses: actions/download-artifact@v4
         if: steps.check.outputs.enabled == 'true'
@@ -97,18 +97,19 @@ jobs:
           repository: ${{ env.TAP_REPO }}
           token: ${{ env.TAP_TOKEN }}
           path: tap
-      - name: Update Formula/bp.rb in tap
+      - name: Update Formula/bypass.rb in tap
         if: steps.check.outputs.enabled == 'true'
         working-directory: tap
         run: |
-          mkdir -p Formula
-          cp ../rendered/bp.rb Formula/bp.rb
+          mkdir -p Formula Aliases
+          cp ../rendered/bypass.rb Formula/bypass.rb
+          ln -sf ../Formula/bypass.rb Aliases/bp
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Formula/bp.rb
+          git add Formula/bypass.rb Aliases/bp
           if git diff --cached --quiet; then
-            echo "Formula/bp.rb is already up to date."
+            echo "Formula/bypass.rb is already up to date."
           else
-            git commit -m "bp ${GITHUB_REF_NAME}"
+            git commit -m "bypass ${GITHUB_REF_NAME}"
             git push
           fi

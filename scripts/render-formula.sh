@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Render Formula/bp.rb from release tarball .sha256 files.
+# Render Formula/bypass.rb from release tarball .sha256 files.
 # Usage: scripts/render-formula.sh <tag> [dist_dir] [repo]
 # Example: scripts/render-formula.sh v0.1.0 dist xiaoxiunique/bypass
 
@@ -35,7 +35,7 @@ if [[ -z "${SHA_DARWIN_ARM64}${SHA_DARWIN_X86_64}${SHA_LINUX_ARM64}${SHA_LINUX_X
 fi
 
 cat <<EOF
-class Bp < Formula
+class Bypass < Formula
   desc "Fast, low-footprint Rust coding agent for the terminal"
   homepage "https://github.com/${REPO}"
   version "${VERSION}"

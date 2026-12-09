@@ -79,7 +79,7 @@ Before doing anything, bp installs as one 18 MB binary (others: 173–312 MB), s
 **Homebrew (macOS & Linux):**
 
 ```sh
-brew install xiaoxiunique/tap/bp
+brew install xiaoxiunique/tap/bypass
 ```
 
 **Shell installer (pre-built binary, SHA-256 verified, no Rust needed):**
