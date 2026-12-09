@@ -1,0 +1,1 @@
+Running `python3 run.py` crashes. Find out why and fix config.load so that keys missing from the settings file fall back to DEFAULTS (keys that are present still win, and APP_DEBUG still forces debug on). Confirm by running it.

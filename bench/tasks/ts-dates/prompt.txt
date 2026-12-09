@@ -1,0 +1,1 @@
+bun test fails for src/range.ts. Fix range.ts so `bun test` passes; do not change the test file.

@@ -1,0 +1,1 @@
+This package does not compile. Fix the compile error in stats.go (do not edit stats_test.go) and make `go test` pass.

@@ -1,0 +1,556 @@
+# Model families bp knows. Matched by model id (lowercased glob, most
+# specific pattern wins), independent of which provider serves the model.
+# Users can add or override entries in ~/.config/bp/models.toml.
+#
+# Sampling: only what OpenCode's provider/transform.ts sends; a model absent
+# from that table gets nothing and the server's defaults apply.
+#
+# idle_compact_minutes = 0 on the DeepSeek entries: DeepSeek's prompt cache
+# outlives an idle hour (its docs: unused cache goes "within a few hours to a
+# few days"; measured sessions: 70% of requests after 30–60 idle minutes and
+# 56% after 3–12 hours still read most of the context from it), so compacting
+# an idle DeepSeek session loses detail and saves nothing.
+
+# DeepSeek V4.1 Flash.
+# Verified 2026-10-10: context 1,000,000 / output 384,000 (models.dev);
+# thinking off/low/high/max accepted, reasoning_content must be echoed on
+# assistant messages (models.dev interleaved.field), vision supported.
+# DeepSeek v4: `medium` ("") turns thinking on and leaves the effort to the
+# API's default, as OpenCode does; on the hard bench tasks explicit `high`
+# wrote 70% more output for the same results (2026-12-09).
+[[model]]
+match = "*deepseek-v4.1-flash*"
+idle_compact_minutes = 0
+context = 1000000
+max_output = 384000
+reasoning = true
+vision = true
+default_thinking = "medium"
+thinking_levels = { off = "disabled", medium = "", low = "low", high = "high", max = "max" }
+prompt = "default"
+edit_tool = "edit"
+
+# The same model on DeepSeek's own API, named `deepseek-flash` there. Its
+# `/models` (2026-12-10): context 1,048,576, output 393,216, effort
+# low/high/max with high the default, images in.
+[[model]]
+match = "*deepseek-flash"
+idle_compact_minutes = 0
+context = 1048576
+max_output = 393216
+reasoning = true
+vision = true
+default_thinking = "medium"
+thinking_levels = { off = "disabled", medium = "", low = "low", high = "high", max = "max" }
+prompt = "default"
+edit_tool = "edit"
+
+# OpenCode Zen's free tier of the same upstream, billed at zero. Its console
+# catalog lists a 200,000 window, but the server enforces the upstream's
+# full 1 MiB: measured 2026-10-16, 1,017,944 prompt tokens answered and
+# 1,067,941 rejected with a bare 400 (it is a token cap, not a body size:
+# 1 MB of dense tokens failed where 4.4 MB of prose passed).
+#
+# The cliff moved on 2026-10-18: that same body is now turned away from about
+# 350,000 tokens. Measured 2026-10-19 by bisection through the endpoint, the
+# pad's character count calibrated against the prompt token count the server
+# itself reports: 456,711 characters = 345,136 tokens answered, 463,330
+# characters (about 350,100 tokens) rejected with `context_length_exceeded`.
+# The gateway log dates the first one it saw to 2026-10-18T21:20.
+#
+# Re-measured 2026-10-22: the cliff has not moved. 346,969 prompt tokens
+# answered and about 347,300 rejected, so it sits just under 350,000. The same
+# probe timed a 302,720-token prompt at 11.1 s direct and 11.0 s through the
+# gateway (residential egress), and 344,000 tokens at 11.9 s — prefill, not the
+# address, is the wait.
+#
+# bp uses 200,000 of it, so a session compacts itself at 0.8 of that window
+# (160,000). The window is set by what a free request can still spend, not by
+# the cliff: measured 2026-10-22, the tier refuses a request larger than what
+# is left of an account's and an exit's daily budget ("Free usage limit
+# reached"), and a 150k-token body was refused everywhere late in the day. A
+# smaller window means smaller requests and more of them fit. At 400,000 a
+# session sat around 263,000 prompt tokens,
+# which is a ~1 MB body, and its prefill sometimes took 40–110 s across
+# attempts (measured 2026-10-21: 13 stalls in half an hour, each waiting out
+# the 90 s ceiling). The 400 the ceiling answers with is one no retry clears.
+[[model]]
+match = "deepseek-v4.1-flash-free"
+idle_compact_minutes = 0
+context = 200000
+max_output = 384000
+reasoning = true
+vision = false
+default_thinking = "medium"
+thinking_levels = { off = "disabled", medium = "", low = "low", high = "high", max = "max" }
+prompt = "default"
+edit_tool = "edit"
+
+# DeepSeek V4 family (Pi's DEEPSEEK_V4_THINKING_LEVEL_MAP; flash adds low).
+[[model]]
+match = "*deepseek-v4*"
+idle_compact_minutes = 0
+context = 1000000
+max_output = 384000
+reasoning = true
+default_thinking = "medium"
+thinking_levels = { off = "disabled", medium = "", high = "high", max = "max" }
+
+[[model]]
+match = "*deepseek-v4-flash*"
+idle_compact_minutes = 0
+context = 1000000
+max_output = 384000
+reasoning = true
+default_thinking = "medium"
+thinking_levels = { off = "disabled", medium = "", low = "low", high = "high", max = "max" }
+sampling = { top_p = 0.95 }
+
+[[model]]
+match = "*deepseek-v4-pro*"
+idle_compact_minutes = 0
+context = 1000000
+max_output = 384000
+reasoning = true
+default_thinking = "medium"
+thinking_levels = { off = "disabled", medium = "", high = "high", max = "max" }
+
+# The vision variant sees images (models.dev: attachment = true).
+[[model]]
+match = "*deepseek-v4-flash-vision*"
+idle_compact_minutes = 0
+context = 1000000
+max_output = 393216
+reasoning = true
+vision = true
+default_thinking = "medium"
+thinking_levels = { off = "disabled", medium = "", low = "low", high = "high", max = "max" }
+
+# Kimi (models.dev moonshotai): thinking via `thinking: {type}`, no
+# reasoning_effort; OpenCode samples K2 thinking / K2.5+ at temperature 1.0
+# (top_p 0.95), plain K2 at 0.6.
+[[model]]
+match = "*kimi-k2*"
+context = 262144
+max_output = 32768
+reasoning = true
+default_thinking = "high"
+thinking_levels = { off = "disabled", high = "enabled" }
+prompt = "kimi"
+sampling = { temperature = 0.6 }
+
+[[model]]
+match = "*kimi-k2-thinking*"
+context = 262144
+max_output = 16384
+reasoning = true
+default_thinking = "high"
+thinking_levels = { high = "enabled" }
+prompt = "kimi"
+sampling = { temperature = 1.0 }
+
+[[model]]
+match = "*kimi-k2.5*"
+context = 262144
+max_output = 32768
+reasoning = true
+vision = true
+default_thinking = "high"
+thinking_levels = { off = "disabled", high = "enabled" }
+prompt = "kimi"
+sampling = { temperature = 1.0, top_p = 0.95 }
+
+[[model]]
+match = "*kimi-k2.6*"
+context = 262144
+max_output = 262144
+reasoning = true
+vision = true
+default_thinking = "high"
+thinking_levels = { off = "disabled", high = "enabled" }
+prompt = "kimi"
+sampling = { temperature = 1.0, top_p = 0.95 }
+
+[[model]]
+match = "*kimi-k3*"
+context = 1048576
+max_output = 1048576
+reasoning = true
+vision = true
+default_thinking = "high"
+thinking_levels = { off = "disabled", high = "enabled" }
+prompt = "kimi"
+sampling = { temperature = 1.0, top_p = 0.95 }
+
+# GLM (z.ai): `thinking: {type, clear_thinking: false}`; OpenCode samples
+# 4.6 / 4.7 at temperature 1.0; 5.2 adds high/max effort.
+[[model]]
+match = "*glm-4.6*"
+context = 200000
+max_output = 32768
+reasoning = true
+default_thinking = "high"
+thinking_levels = { off = "disabled", high = "enabled" }
+sampling = { temperature = 1.0 }
+
+[[model]]
+match = "*glm-4.7*"
+context = 200000
+max_output = 131072
+reasoning = true
+default_thinking = "high"
+thinking_levels = { off = "disabled", high = "enabled" }
+sampling = { temperature = 1.0 }
+
+[[model]]
+match = "*glm-5*"
+context = 200000
+max_output = 131072
+reasoning = true
+default_thinking = "high"
+thinking_levels = { off = "disabled", high = "enabled" }
+
+[[model]]
+match = "*glm-5.2*"
+context = 1000000
+max_output = 131072
+reasoning = true
+default_thinking = "high"
+thinking_levels = { off = "none", high = "high", max = "max" }
+
+# Qwen: `enable_thinking` on DashScope, chat_template_kwargs elsewhere.
+[[model]]
+match = "*qwen3*"
+context = 262144
+max_output = 65536
+reasoning = true
+default_thinking = "high"
+thinking_levels = { off = "off", high = "on" }
+
+[[model]]
+match = "*qwen3-coder*"
+context = 262144
+max_output = 65536
+reasoning = false
+
+[[model]]
+match = "*qwen3.5*"
+context = 1000000
+max_output = 65536
+reasoning = true
+vision = true
+default_thinking = "high"
+thinking_levels = { off = "off", high = "on" }
+
+# MiniMax: OpenCode samples M2 at temperature 1.0, top_p 0.95, top_k 20
+# (M2.x 40). Its Anthropic endpoint is the better fit; chat works too.
+[[model]]
+match = "*minimax-m2*"
+context = 204800
+max_output = 131072
+reasoning = true
+default_thinking = "high"
+thinking_levels = { high = "on" }
+sampling = { temperature = 1.0, top_p = 0.95, top_k = 20 }
+
+[[model]]
+match = "*minimax-m2.*"
+context = 204800
+max_output = 131072
+reasoning = true
+default_thinking = "high"
+thinking_levels = { high = "on" }
+sampling = { temperature = 1.0, top_p = 0.95, top_k = 40 }
+
+[[model]]
+match = "*minimax-m3*"
+context = 1000000
+max_output = 512000
+reasoning = true
+vision = true
+default_thinking = "high"
+thinking_levels = { off = "disabled", high = "adaptive" }
+
+# OpenAI GPT-5.x / 6.x over Responses (Codex's models: gpt-5.6-sol,
+# gpt-5.6-terra, gpt-6-sol, gpt-6.1-sol, gpt-6-astra, ...).
+# Verified 2026-10-11 through a Codex relay: Codex's model cache gives a
+# 272,000 context and efforts low/medium/high/xhigh; reasoning comes back
+# as a summary plus encrypted content, replayed on the next request.
+[[model]]
+match = "gpt-5*"
+context = 272000
+max_output = 128000
+reasoning = true
+vision = true
+default_thinking = "high"
+thinking_levels = { low = "low", medium = "medium", high = "high", max = "xhigh" }
+
+# GPT-5.6 (Sol, Terra, Luna): 1,050,000 context, 128k output (OpenAI's API
+# docs, 2026-10). Past 272k input a request is billed 2x input, 1.5x
+# output, which is why Codex defaults to 272k; cap it in
+# ~/.config/bp/models.toml (context = 272000) to stay under that.
+[[model]]
+match = "gpt-5.6*"
+context = 1050000
+max_output = 128000
+reasoning = true
+vision = true
+default_thinking = "high"
+thinking_levels = { low = "low", medium = "medium", high = "high", max = "xhigh" }
+
+# Medium, as Codex runs them (it sends no effort; the API's default is
+# medium). Seen in Codex 0.156.1's requests, 2026-12-09.
+[[model]]
+match = "gpt-6*"
+context = 272000
+max_output = 128000
+reasoning = true
+vision = true
+default_thinking = "medium"
+thinking_levels = { low = "low", medium = "medium", high = "high", max = "xhigh" }
+
+[[model]]
+match = "codex-*"
+context = 272000
+max_output = 128000
+reasoning = true
+vision = true
+default_thinking = "medium"
+thinking_levels = { low = "low", medium = "medium", high = "high", max = "xhigh" }
+
+# Claude over Anthropic Messages. Verified 2026-10-12 through a relay:
+# adaptive thinking (`output_config.effort` low/medium/high/xhigh/max) is
+# accepted by 4.6 and later and required by claude-opus-5-5; Haiku 4.5
+# takes only a token budget (its levels below are budgets).
+[[model]]
+match = "claude-*"
+context = 200000
+max_output = 64000
+reasoning = true
+vision = true
+default_thinking = "high"
+thinking_levels = { low = "low", medium = "medium", high = "high", max = "max" }
+compat = { thinking_format = "anthropic_adaptive" }
+
+# 1M context, no beta header, standard per-token price beyond 200k
+# (Anthropic's model pages, 2026-10): Opus 5.5 and 5, Opus 4.8, Sonnet 5.
+# Opus 5.5: 128k output; Anthropic advises effort medium to start.
+[[model]]
+match = "claude-opus-5*"
+context = 1000000
+max_output = 128000
+reasoning = true
+vision = true
+default_thinking = "high"
+thinking_levels = { low = "low", medium = "medium", high = "high", max = "max" }
+compat = { thinking_format = "anthropic_adaptive" }
+
+[[model]]
+match = "claude-opus-5-5*"
+context = 1000000
+max_output = 128000
+reasoning = true
+vision = true
+default_thinking = "medium"
+thinking_levels = { low = "low", medium = "medium", high = "high", max = "max" }
+compat = { thinking_format = "anthropic_adaptive" }
+
+[[model]]
+match = "claude-opus-4-8*"
+context = 1000000
+max_output = 128000
+reasoning = true
+vision = true
+default_thinking = "high"
+thinking_levels = { low = "low", medium = "medium", high = "high", max = "max" }
+compat = { thinking_format = "anthropic_adaptive" }
+
+# Medium, as Claude Code 2.1.310 sends it (`output_config.effort`), 2026-12-09.
+[[model]]
+match = "claude-sonnet-5*"
+context = 1000000
+max_output = 64000
+reasoning = true
+vision = true
+default_thinking = "medium"
+thinking_levels = { low = "low", medium = "medium", high = "high", max = "max" }
+compat = { thinking_format = "anthropic_adaptive" }
+
+[[model]]
+match = "claude-haiku-4-5*"
+context = 200000
+max_output = 64000
+reasoning = true
+vision = true
+default_thinking = "medium"
+thinking_levels = { low = "2048", medium = "8000", high = "16000", max = "32000" }
+compat = { thinking_format = "anthropic_budget" }
+
+[[model]]
+match = "claude-*-4-5-*"
+context = 200000
+max_output = 64000
+reasoning = true
+vision = true
+default_thinking = "medium"
+thinking_levels = { low = "2048", medium = "8000", high = "16000", max = "32000" }
+compat = { thinking_format = "anthropic_budget" }
+
+# List prices, USD per million tokens (models.dev, 2026-10-12), for the cost
+# estimates in /status and the cache-miss notice. Gateways and relays may
+# bill otherwise. A cache price left out is the input price; `long` applies
+# to a request whose prompt exceeds `above` tokens. Add or override entries
+# in ~/.config/bp/models.toml.
+[[price]]
+match = "*deepseek-v4-flash*"
+input = 0.15
+output = 0.6
+cache_read = 0.003
+
+[[price]]
+match = "*deepseek-v4.1-flash*"
+input = 0.15
+output = 0.6
+cache_read = 0.003
+
+[[price]]
+match = "*deepseek-flash"
+input = 0.15
+output = 0.6
+cache_read = 0.003
+
+[[price]]
+match = "*deepseek-v4-pro*"
+input = 0.66
+output = 1.98
+cache_read = 0.022
+
+[[price]]
+match = "*kimi-k3*"
+input = 3
+output = 15
+cache_read = 0.3
+
+[[price]]
+match = "*glm-5.2*"
+input = 1.4
+output = 4.4
+cache_read = 0.26
+
+[[price]]
+match = "gpt-5.6-sol*"
+input = 4
+output = 20
+cache_read = 0.4
+above = 272000
+long = { input = 8, output = 30, cache_read = 0.8 }
+
+[[price]]
+match = "gpt-5.6-terra*"
+input = 2
+output = 12
+cache_read = 0.2
+above = 272000
+long = { input = 4, output = 18, cache_read = 0.4 }
+
+[[price]]
+match = "gpt-5.6-luna*"
+input = 0.2
+output = 1.2
+cache_read = 0.02
+above = 272000
+long = { input = 0.4, output = 1.8, cache_read = 0.04 }
+
+[[price]]
+match = "gpt-6.1-sol*"
+input = 2
+output = 10
+cache_read = 0.1
+above = 272000
+long = { input = 4, output = 15, cache_read = 0.2 }
+
+[[price]]
+match = "claude-fable-5*"
+input = 10
+output = 50
+cache_read = 1
+cache_write = 12.5
+
+[[price]]
+match = "claude-opus-5-5*"
+input = 4
+output = 20
+cache_read = 0.2
+cache_write = 5
+
+[[price]]
+match = "claude-opus-5*"
+input = 5
+output = 25
+cache_read = 0.5
+cache_write = 6.25
+
+[[price]]
+match = "claude-opus-4-8*"
+input = 5
+output = 25
+cache_read = 0.5
+cache_write = 6.25
+
+[[price]]
+match = "claude-sonnet-5*"
+input = 2
+output = 10
+cache_read = 0.2
+cache_write = 2.5
+
+[[price]]
+match = "claude-haiku-4-5*"
+input = 1
+output = 5
+cache_read = 0.1
+cache_write = 1.25
+
+[[price]]
+match = "claude-sonnet-4*"
+input = 3
+output = 15
+cache_read = 0.3
+cache_write = 3.75
+
+[[price]]
+match = "claude-opus-4*"
+input = 15
+output = 75
+cache_read = 1.5
+cache_write = 18.75
+
+[[price]]
+match = "gpt-5*"
+input = 1.25
+output = 10
+cache_read = 0.125
+
+[[price]]
+match = "gpt-5-mini*"
+input = 0.25
+output = 2
+cache_read = 0.025
+
+[[price]]
+match = "o4-mini*"
+input = 1.1
+output = 4.4
+cache_read = 0.275
+
+[[price]]
+match = "deepseek-chat*"
+input = 0.28
+output = 0.42
+cache_read = 0.028
+
+[[price]]
+match = "deepseek-reasoner*"
+input = 0.28
+output = 0.42
+cache_read = 0.028

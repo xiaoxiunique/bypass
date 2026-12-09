@@ -1,0 +1,1 @@
+The test averageFractional in Tests/ScoresTests/ScoresTests.swift fails. Fix the bug in Sources/Scores/Scores.swift (do not edit the test file) and make `swift test` pass.

@@ -1,0 +1,6 @@
+Replaces an exact string in a file.
+
+- Read the file earlier in the conversation first, or the edit fails.
+- `oldString` must match the file exactly, indentation included, without the Read line prefix (`12: `). It must be unique unless `replaceAll` is set; add surrounding lines to make it so.
+- `replaceAll: true` replaces every occurrence, e.g. to rename a variable across the file.
+- Prefer editing existing files to creating new ones.

@@ -1,0 +1,57 @@
+# Architecture
+
+`bp` is a Cargo workspace of five crates with a strict one-way dependency graph:
+
+```text
+bp-types  ←  bp-llm  ←  bp-core  ←  bp-tools  ←  bp-cli
+```
+
+## Crates
+
+| Crate | Responsibility |
+|---|---|
+| `bp-types` | Wire and state data structures (`Message`, `Part`, `AgentEvent`, `Usage`, `StopReason`). Depends only on `serde`. |
+| `bp-llm` | Three streaming wire protocols (`chat_compat.rs` for OpenAI Chat Completions, `responses.rs` for OpenAI Responses, `anthropic.rs` for Anthropic Messages), lenient JSON argument repair (`json_repair.rs`), and `models.toml` metadata/pricing catalog. |
+| `bp-core` | The minimal agent loop (`agent.rs`), `Hooks` extension trait (`hooks.rs`), Codex-style input queue (`inbox.rs`), tree-structured JSONL sessions (`session.rs`) with SQLite/FTS5 search (`index.rs`), compaction (`compact.rs`), shadow-git `/undo` snapshots (`snapshot.rs`), scheduled jobs (`jobs.rs`), lifecycle hooks (`lifecycle.rs`), memory (`memory.rs`), and config loading (`config.rs`). |
+| `bp-tools` | Built-in tools and the policy ("smart") layer assembled in `lib.rs`: 9-step fuzzy edit matcher (`replace.rs`), Codex `apply_patch` (`patch.rs`), in-process search (`search.rs`), LSP diagnostics (`lsp.rs`), MCP client (`mcp.rs`), background terminals (`terminals.rs`), subagent fleet (`fleet.rs`, `agents.rs`), web search/fetch (`web.rs`), and tool guards (`smart.rs`, `mode.rs`). |
+| `bp-cli` | The `bp` binary: interactive ratatui TUI (`tui/`), headless print/JSON mode (`-p`), JSONL RPC mode (`rpc.rs`), per-session Unix domain socket (`socket.rs`), `bp cron`/`scheduler` (`sched.rs`), hot binary upgrade (`upgrade.rs`), and subagent spawning (`child.rs`). |
+
+## Core Design Invariants
+
+### 1. Mechanism vs. Policy
+
+`bp-core`'s turn loop (`Agent::run_turn`) owns sampling, retries, streaming preemption, tool dispatch, and persistence. Policy — plan mode read-only gates, doom-loop blocking, truncation, tool-call repair, max-steps, diagnostics, MCP dynamic tool injection — plugs in via the `Hooks` trait (`crates/bp-core/src/hooks.rs`):
+
+- `prepare_request(&mut TurnRequest, &[Message])` — adjust system prompt, tool specs, or trailing synthetic messages before sending.
+- `transform_context(&mut Vec<Message>)` — view-time transformations without mutating persisted history.
+- `before_tool(&ToolCallView) -> ToolGate` — allow or block a tool call.
+- `after_tool(&ToolCallView, &mut ToolOutput)` — truncate output, append diagnostics, etc.
+- `on_event(&AgentEvent)` — observe lifecycle and streaming events.
+
+### 2. Prompt Cache as the Design Centre
+
+Provider prompt caches reward byte-identical prefixes (`system`, `tools`, and message prefix). `Agent` maintains a `Sent` snapshot (`Handle.sent`) of the exact last request as sent — including everything injected by `prepare_request` hooks — and tracks a FNV-1a `prefix_fingerprint`.
+
+Every auxiliary feature reuses that exact prefix and only appends at the tail:
+- **In-place compaction** (`summary_in_place`) asks the session model to summarize at the end of its cached conversation before falling back to a separate text-only summary.
+- **`/side` and `/ask`** fork from `Handle.sent` past a boundary note without writing back to the main session.
+- **Subagent `fork`** inherits the parent's `system`, `tools`, `model`, and `cache_key`.
+- **Summaries, session titles, and `/auto` supervision** append a single prompt to the cached prefix.
+- **Session prompt pinning** stores the initial system prompt in the session file so date rollovers or binary upgrades never silently invalidate the prefix on resume.
+
+### 3. Atomic Input Queue (Codex Model)
+
+`Inbox` (`crates/bp-core/src/inbox.rs`) holds `running`, `accepting_steers`, `steers`, `rejected`, and `queued` under one lock:
+- **Enter (steer)** enters before the next sampling step and cancels an in-flight stream (`instant_interrupt`).
+- **Tab (queue)** waits until the active turn ends and runs as its own turn.
+- Atomic `try_steer`, `try_queue`, and `next_turn_input_or_idle` eliminate check-then-act races across TUI, RPC, Unix sockets, background terminals, and subagent completions.
+
+### 4. External Host & Lifecycle Protocol
+
+`bp` integrates with any terminal multiplexer, IDE, or orchestrator via two standard mechanisms:
+- **RPC mode (`bp --rpc`)**: emits `{"type":"session_info","session_id":...}` first, then JSONL `AgentEvent` lines on stdout; reads JSONL commands (`prompt`, `steer`, `queue`, `abort`, `answer`, `dismiss`, `set_model`, etc.) on stdin.
+- **Lifecycle hooks (`[hooks]` or `BP_LIFECYCLE_COMMAND`)**: invokes an external command with a JSON payload on stdin for `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `Waiting`, `Stop` (including `last_assistant_message` and `tools_used`), `Error`, `SessionEnd`, and `Auto*` events.
+
+### 5. Offline-First Testing
+
+Tests never touch the network. `bp_core::testkit::Mock` runs a local scripted SSE server that queues responses and records exact HTTP request JSON bodies, enabling deterministic end-to-end verification of streaming, preemption, retries, compaction, prompt-cache stability, RPC, and subagents in seconds.

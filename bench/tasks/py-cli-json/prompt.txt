@@ -1,0 +1,1 @@
+Add a --json flag to report.py. With --json it prints a JSON array of objects like {"name": "alpha", "count": 3} (same filtering by --min, same order) instead of the tab-separated lines. Without --json the output must stay exactly as it is now.

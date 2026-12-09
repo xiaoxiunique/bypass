@@ -1,0 +1,1 @@
+Make the integration test tests/level.rs pass: implement Display (lowercase names), FromStr (case-insensitive; an unknown name is an error) and ordering (Debug < Info < Warn < Error) for Level in src/lib.rs. Run `cargo test` to confirm.

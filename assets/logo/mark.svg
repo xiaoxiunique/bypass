@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#11191D"/>
+      <stop offset="100%" stop-color="#080C0E"/>
+    </linearGradient>
+    <linearGradient id="borderGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#34D399" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="mintEmerald" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6EE7B7"/>
+      <stop offset="50%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="deepEmerald" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+  </defs>
+  <!-- Cached-prefix echo chevron -->
+  <path d="M 189 286 H 279 L 461 512 L 279 738 H 189 L 371 512 Z" fill="#174436"/>
+  <!-- Primary prompt chevron (full base in deep emerald, upper wing in mint emerald for seamless fold) -->
+  <path d="M 327 286 H 443 L 625 512 L 443 738 H 327 L 509 512 Z" fill="url(#deepEmerald)"/>
+  <path d="M 327 286 H 443 L 625 512 H 509 Z" fill="url(#mintEmerald)"/>
+  <!-- Terminal cursor bar aligned to bottom baseline -->
+  <rect x="599" y="650" width="236" height="88" rx="14" fill="#6EE7B7"/>
+</svg>

@@ -1,0 +1,40 @@
+[package]
+name = "bp-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+async-trait = "0.1.92"
+bp-core = { version = "0.1.0", path = "../bp-core" }
+bp-llm = { version = "0.1.0", path = "../bp-llm" }
+bp-tools = { version = "0.1.0", path = "../bp-tools" }
+bp-types = { version = "0.1.0", path = "../bp-types" }
+chrono = { version = "0.4.45", features = ["serde"] }
+clap = { version = "4.6.7", features = ["derive"] }
+crossterm = { version = "0.29.0", features = ["event-stream"] }
+dirs = "7.0.0"
+futures = "0.3.34"
+ignore = "0.4.33"
+libc = "0.2.190"
+pulldown-cmark = { version = "0.13.4", default-features = false }
+ratatui = "0.30.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "json", "http2"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+tokio = { version = "1.53.2", features = ["full"] }
+tokio-util = "0.7.20"
+toml_edit = "0.25.17"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+unicode-width = "0.2.2"
+
+[[bin]]
+name = "bp"
+path = "src/main.rs"
+
+[dev-dependencies]
+tempfile = "3.27.0"

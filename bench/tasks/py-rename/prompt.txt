@@ -1,0 +1,1 @@
+Rename the function fetch_user to load_user everywhere in the app package (definition and every caller). Keep behaviour the same. Then run `python3 -m unittest -q` to confirm.

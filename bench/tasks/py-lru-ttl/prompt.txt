@@ -1,0 +1,10 @@
+Add expiry to the cache in cache.py and fix what is wrong with it today.
+
+- `LRUCache(capacity, ttl=None, clock=time.monotonic)`: `ttl` is a default lifetime in seconds for new entries (None: never expire); `clock` returns the current time in seconds.
+- `put(key, value, ttl=...)` takes an optional per-entry ttl that overrides the default; passing `ttl=None` explicitly means that entry never expires. Putting an existing key replaces its value and restarts its lifetime.
+- An entry whose lifetime is over behaves as if it were not there: `get` returns the default and counts a miss, and `len()` does not count it.
+- `stats()` gains an "expired" count: entries dropped because their lifetime ran out. "evictions" stays for entries dropped to make room. When the cache is full, expired entries are dropped before any live entry is evicted.
+- It is meant to be a least-recently-used cache: make sure it actually is one.
+- `UserService` accepts `ttl` and `clock` and passes them to its cache. A user that is falsy (e.g. `{}`) must still be served from the cache.
+
+Run the tests with `python3 -m unittest -q`; keep test_cache.py passing and unchanged.

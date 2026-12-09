@@ -1,0 +1,8 @@
+Make the event bus in src/bus.ts type-safe and fix its rough edges:
+
+- `EventBus<E extends Record<string, unknown>>`, where E maps event names to payload types. `on`, `once` and `emit` only accept event names of E, and payloads/handlers of the matching type.
+- `on(event, handler)` and `once(event, handler)` return a function that unsubscribes the handler (calling it again is harmless); `off` can go. A `once` handler runs at most once, even if it emits the same event itself.
+- During `emit`, handlers that unsubscribe themselves must not make others be skipped, and handlers added during an emit only run from the next emit on.
+- Put the app's event map in a new file src/events.ts as `export type AppEvents = {...}` (the events `Cart` emits) and use `EventBus<AppEvents>` in src/cart.ts and src/notify.ts.
+
+No `any` in src/bus.ts, src/cart.ts, src/notify.ts or src/events.ts. `bun test` must pass and `tsc --noEmit -p .` must be clean; do not change src/cart.test.ts.

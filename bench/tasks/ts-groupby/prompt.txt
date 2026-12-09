@@ -1,0 +1,1 @@
+Implement groupBy and countBy in src/collections.ts so that src/collections.test.ts passes with `bun test` and `tsc --noEmit -p .` is clean (they must be properly typed generics, no `any`).

@@ -1,0 +1,1 @@
+This crate does not compile. Fix the compile errors in src/lib.rs (keep the API and the test as they are) and make `cargo test` pass.

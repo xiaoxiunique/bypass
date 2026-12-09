@@ -1,0 +1,1 @@
+The tests in test/task_list_test.dart fail because TaskList has no `clear` method. Add a `clear()` method to lib/task_list.dart that removes all tasks, and make `flutter test` pass. Do not edit the test file.

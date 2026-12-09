@@ -1,0 +1,6 @@
+Reads a file, or lists a directory, from the local filesystem.
+
+- `filePath` is relative to the working directory, or absolute. Up to 2000 lines from `offset` (1-based) are returned, each prefixed with its number as `12: `; longer lines are cut at 2000 characters. Directory entries come one per line, `/` marking subdirectories.
+- Read the files you know you need together, in parallel calls, and in large windows rather than small slices. Use Grep for a needle in a large file, Glob when unsure of a path.
+- Do not read a file again to check an edit you just made: Edit and Write fail loudly when they do not apply.
+- Images and PDFs are returned as attachments.

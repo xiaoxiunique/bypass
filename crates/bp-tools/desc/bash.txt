@@ -1,0 +1,13 @@
+Runs a shell command and returns its output.
+
+- Commands run in the working directory; to run one elsewhere set `workdir` rather than writing `cd dir && ...`. Quote paths that contain spaces.
+- A command still running after 2 minutes is not killed: it goes on in the background and you are told when it ends. Set `timeout` (milliseconds) only to kill it at that point instead.
+- Scratch space outside the workspace: `${TMP}` (it exists already).
+- Waiting never takes a turn. Start what takes minutes or never ends (long builds, servers, watchers) with `run_in_background: true`, not `&`; you are told when it ends, so end your turn or do other work meanwhile. Commands that finish in seconds just run in the foreground. To wait until it is ready rather than finished, add `until_output` (a regex for the line it prints when ready, e.g. `listening on`) or `until` (a check such as `nc -z localhost 8080`): the call returns once it is ready. `bash_output` reads new output, `kill_shell` stops it.
+- Something that must stay up for later steps (a tunnel like `iproxy`, a proxy, a dev server): add `keep_alive: true` (with `until` as its health check). bp restarts it when it dies and tells you only if it cannot; starting it again reuses the running one. So run the plain command: no retry loop around it, and never `pkill` and restart it yourself.
+- A foreground `sleep` of 5 seconds or more, or a `while`/`until` loop that polls with `sleep`, is refused: use the above instead.
+- Output over 2000 lines or 50 KB is cut and saved to a file: Read or Grep that file instead of running the command again through `head` or `tail`.
+- Files have their own tools: Read (not cat, head, tail), `rg` when it is installed or else Grep and Glob (not grep, find), Edit and Write (not sed, awk, echo redirection). Do not use the shell to talk to the user.
+- Independent commands go in parallel calls in one response; dependent ones in one call joined with `&&`.
+
+Git: commit, amend, push or open a pull request only when asked. Do not change git config, skip hooks, use interactive `-i` flags or force-push unless asked. Stage only the files you mean to, never secrets, and follow the repo's commit message style. Use `gh` for GitHub.

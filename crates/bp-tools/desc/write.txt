@@ -1,0 +1,3 @@
+Writes a file, replacing it if it exists.
+
+Use it to create a file or to replace one entirely; Read an existing file first, or the write fails. For partial changes use Edit. Do not create documentation files (*.md, README) unless asked.

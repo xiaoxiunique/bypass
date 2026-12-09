@@ -1,0 +1,1 @@
+`tsc --noEmit -p .` reports type errors: money.format now takes a Money object ({amount, currency}) instead of (amount, currency). Update every caller in src/ to the new signature, keeping what each call means. Confirm with `tsc --noEmit -p .`.

@@ -1,0 +1,1 @@
+Users in America/New_York report that the daily totals from `report.report.daily_totals` are wrong for reports that span a daylight-saving change: some events land on the wrong day. Find the cause and fix it for every timezone, not just New York. The existing tests run with `python3 -m unittest -q`; keep them passing and do not change them.

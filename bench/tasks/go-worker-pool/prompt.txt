@@ -1,0 +1,7 @@
+`pool.Run` in pool.go is broken under load: with several workers its results come back in the wrong order and `go test -race` reports data races. Fix it so that:
+
+- results are in the order of `jobs`, for any number of workers (fewer than 1 worker means 1), and jobs really run in parallel;
+- on the first job error it stops starting new jobs, cancels the context passed to running jobs, and returns that error with nil results, without waiting for jobs that never started;
+- when the caller's context is cancelled it returns `ctx.Err()` promptly in the same way.
+
+`go test -race ./...` must pass; do not change pool_test.go.

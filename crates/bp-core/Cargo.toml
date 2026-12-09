@@ -1,0 +1,28 @@
+[package]
+name = "bp-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+async-trait = "0.1.92"
+bp-llm = { version = "0.1.0", path = "../bp-llm" }
+bp-types = { version = "0.1.0", path = "../bp-types" }
+chrono = { version = "0.4.45", features = ["serde"] }
+croner = "4.0.1"
+dirs = "7.0.0"
+futures = "0.3.34"
+rand = "0.10.3"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "json", "http2"] }
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+tokio = { version = "1.53.2", features = ["full"] }
+tokio-util = "0.7.20"
+toml = "1.1.8"
+tracing = "0.1.44"
+
+[dev-dependencies]
+filetime = "0.2.29"
+tempfile = "3.27.0"

@@ -1,0 +1,6 @@
+This crate loads layered configuration (see src/lib.rs). Two changes:
+
+1. Bug: unrelated environment variables such as PATH or HOME end up in the config. Only `APP_*` variables are configuration.
+2. Feature: add `pub fn load_with_overrides(file_text: &str, vars: &[(&str, &str)], overrides: &[&str]) -> Result<Config, String>`. Each override is `key=value` (split at the first `=`; key and value are trimmed) and wins over every other layer. An override with no `=` or an empty key is an error `Err(format!("bad override: {o}"))` with the override as given. File errors are reported as before. With no overrides it returns exactly what `load` returns.
+
+`cargo test` must pass; do not change the existing tests.

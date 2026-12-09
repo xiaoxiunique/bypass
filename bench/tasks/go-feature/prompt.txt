@@ -1,0 +1,1 @@
+The test TestRemove in cart_test.go is failing because Cart has no Remove method. Add a Remove(name string) error method to cart.go that removes the item with that name (returning an error if it is not found) and make `go test` pass. Do not edit cart_test.go.
