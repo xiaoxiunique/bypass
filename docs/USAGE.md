@@ -138,7 +138,7 @@ output = 4.0
 cache_read = 0.1
 ```
 
-`bp prompt <model>` opens `~/.config/bp/prompts/<id>.md` in `$EDITOR` (seeded from the built-in template) so you can customize a model's system prompt without rebuilding.
+`bp prompt <model>` opens `~/.config/bp/prompts/<id>.md` in `$EDITOR` (seeded from the built-in template) so you can customize a model's system prompt without rebuilding. `/model` swaps it for the new model's prompt mid-session; a `--system-file` prompt stays.
 
 ## Tools
 

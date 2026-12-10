@@ -920,3 +920,42 @@ async fn merged_pending_inputs_mark_every_client_id_done() {
         "merged client_ids must all be marked PendingDone"
     );
 }
+
+/// The system prompt of the next request after switching from the mock's
+/// deepseek model to claude-opus-5-5, with `custom` as deepseek's own prompt file.
+async fn system_after_switch(system: &str, custom: Option<&str>) -> String {
+    let m = Mock::default();
+    m.push(text("ok"));
+    let mut a = agent(&m, ToolRegistry::new()).await;
+    a.system = system.into();
+    let mut claude = a.model.clone();
+    claude.info = bp_llm::models::Registry::builtin().resolve("claude-opus-5-5").0;
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let _g = crate::session::tests_env::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var("BP_CONFIG_DIR", dir.path()) };
+        if let Some(c) = custom {
+            std::fs::create_dir(dir.path().join("prompts")).unwrap();
+            std::fs::write(crate::prompt::custom_path("deepseek-v4.1-flash"), c).unwrap();
+        }
+        a.set_model(claude);
+        unsafe { std::env::remove_var("BP_CONFIG_DIR") };
+    }
+    a.run_turn(PendingInput::new("hi")).await;
+    m.requests()[0]["messages"][0]["content"].as_str().unwrap_or("").to_string()
+}
+
+#[tokio::test]
+async fn switching_models_swaps_in_the_new_models_prompt() {
+    let sys = system_after_switch("DEEPSEEK ONLY\n\n<env>here</env>", Some("DEEPSEEK ONLY\n")).await;
+    let claude = bp_llm::models::Registry::builtin().resolve("claude-opus-5-5").0;
+    assert!(!sys.contains("DEEPSEEK ONLY"), "{sys}");
+    assert!(sys.starts_with(crate::prompt::base_prompt(&claude.prompt)), "{}", &sys[..sys.len().min(80)]);
+    assert!(sys.ends_with("\n\n<env>here</env>"), "the rest of the prompt stays as it was");
+}
+
+#[tokio::test]
+async fn switching_models_keeps_a_system_file_prompt() {
+    let sys = system_after_switch("MY OWN SYSTEM FILE\n<env>here</env>", None).await;
+    assert_eq!(sys, "MY OWN SYSTEM FILE\n<env>here</env>");
+}

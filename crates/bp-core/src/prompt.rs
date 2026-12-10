@@ -31,6 +31,12 @@ pub fn custom_path(model_id: &str) -> PathBuf {
     crate::config::config_dir().join("prompts").join(format!("{}.md", model_id.to_ascii_lowercase().replace('/', "_")))
 }
 
+/// The part of the system prompt that belongs to the model: its custom
+/// file, else its named prompt. Everything after it is the same for any model.
+pub fn model_prompt(prompt_name: &str, model_id: &str) -> String {
+    std::fs::read_to_string(custom_path(model_id)).ok().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| base_prompt(prompt_name).to_string())
+}
+
 pub struct PromptInput<'a> {
     pub prompt_name: &'a str,
     pub provider: &'a str,
@@ -57,7 +63,7 @@ pub struct BuiltPrompt {
 
 pub fn build(input: &PromptInput) -> BuiltPrompt {
     let mut parts: Vec<String> = Vec::new();
-    parts.push(input.override_prompt.clone().or_else(|| std::fs::read_to_string(custom_path(input.model_id)).ok().filter(|t| !t.trim().is_empty())).unwrap_or_else(|| base_prompt(input.prompt_name).to_string()));
+    parts.push(input.override_prompt.clone().unwrap_or_else(|| model_prompt(input.prompt_name, input.model_id)));
     // What is the same in every session first, the environment and the rest
     // after it, so a new session reuses the cached start (`ENV_HEAD`).
     let tools = tools_block(&input.cli_tools);

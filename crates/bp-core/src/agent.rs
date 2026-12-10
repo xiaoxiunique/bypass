@@ -428,17 +428,30 @@ impl Agent {
     }
 
     /// Switch the model, and note it in the session: a resume goes on with
-    /// it even before it has answered anything.
+    /// it even before it has answered anything. The system prompt starts
+    /// with the new model's own prompt in place of the old one's (one model's
+    /// prompt can make another refuse); a new model has no cached prefix to
+    /// keep anyway. A `--system-file` prompt is left as it is.
     pub fn set_model(&mut self, model: Model) {
         self.persist(EntryBody::ModelChange {
             provider: model.provider.name.clone(),
             model: model.info.id.clone(),
         });
+        let old = crate::prompt::model_prompt(&self.model.info.prompt, &self.model.info.id);
+        let new = crate::prompt::model_prompt(&model.info.prompt, &model.info.id);
+        if old != new {
+            if let Some(rest) = self.system.strip_prefix(old.as_str()) {
+                self.system = format!("{new}{rest}");
+                self.persist(EntryBody::Custom { kind: "system".into(), data: serde_json::json!({"text": self.system}) });
+            }
+        }
         self.model = model.clone();
         let mut slot = self.handle.sent.lock().unwrap();
         if let Some(prev) = slot.as_ref() {
             let mut next = (**prev).clone();
             next.model = model;
+            next.fingerprint = prefix_fingerprint(&self.system, &next.tools);
+            next.system = self.system.clone();
             next.seq += 1;
             *slot = Some(Arc::new(next));
         }

@@ -168,7 +168,7 @@ bp --rpc                                                # JSONL stdio runtime fo
 
 | Command | What it does |
 |---|---|
-| `/model [query]` · `/thinking <level>` | Switch model (fuzzy match) or thinking effort (`off`/`low`/`medium`/`high`/`max`) |
+| `/model [query]` · `/thinking <level>` | Switch model (fuzzy match; the session goes on with the new model's own system prompt) or thinking effort (`off`/`low`/`medium`/`high`/`max`) |
 | `/side [question]` | Side conversation forked on the cached prefix while main work continues |
 | `/ask <project> <question>` | Ask another live or closed `bp` session over its Unix socket |
 | `/undo` · `/redo` | Restore or reapply the last turn's file changes via shadow git snapshots |

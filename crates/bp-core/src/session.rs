@@ -258,13 +258,17 @@ pub fn last_model(path: &[&Entry]) -> Option<String> {
     })
 }
 
-/// The system prompt a session started with, and that day's date: a
-/// resume uses it as it was, so the cached prefix holds.
+/// The system prompt a session started with (or last switched to with a
+/// model change), and the day it started: a resume uses it as it was, so
+/// the cached prefix holds.
 pub fn stored_system(path: &[&Entry]) -> Option<(String, String)> {
-    path.iter().rev().find_map(|e| match &e.body {
-        EntryBody::Custom { kind, data } if kind == "system" => Some((data["text"].as_str()?.to_string(), data["date"].as_str().unwrap_or("").to_string())),
+    let system = |e: &&&Entry| match &e.body {
+        EntryBody::Custom { kind, data } if kind == "system" => Some(data.clone()),
         _ => None,
-    })
+    };
+    let text = path.iter().rev().find_map(|e| system(&e)?["text"].as_str().map(str::to_string))?;
+    let date = path.iter().rev().find_map(|e| system(&e)?["date"].as_str().map(str::to_string)).unwrap_or_default();
+    Some((text, date))
 }
 
 /// The fingerprint of the last request's system prompt and tools.
@@ -536,6 +540,16 @@ mod tests {
         assert_eq!(last_model(&[&a, &switch]).as_deref(), Some("work/claude-opus-5-5"), "switched, no answer yet");
         assert_eq!(last_model(&[&switch, &user, &a]).as_deref(), Some("gateway/deepseek-v4.1-flash"));
         assert_eq!(last_model(&[&user]), None);
+    }
+
+    #[test]
+    fn a_resume_takes_the_prompt_of_the_last_switch_and_the_day_the_session_started() {
+        let e = |data: serde_json::Value| Entry { id: "x".into(), parent_id: None, timestamp: "t".into(), body: EntryBody::Custom { kind: "system".into(), data } };
+        let start = e(serde_json::json!({"text": "deepseek's", "date": "Wed Dec 09 2026"}));
+        let switch = e(serde_json::json!({"text": "claude's"}));
+        assert_eq!(stored_system(&[&start, &switch]), Some(("claude's".into(), "Wed Dec 09 2026".into())));
+        assert_eq!(stored_system(&[&start]), Some(("deepseek's".into(), "Wed Dec 09 2026".into())));
+        assert_eq!(stored_system(&[]), None);
     }
     use bp_types::Message;
 
