@@ -37,7 +37,7 @@ jobs:
           name="bp-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "dist/${name}"
           cp "target/${{ matrix.target }}/release/bp" "dist/${name}/bp"
-          cp LICENSE README.md "dist/${name}/"
+          cp LICENSE README.md README.en.md "dist/${name}/"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           shasum -a 256 "dist/${name}.tar.gz" > "dist/${name}.tar.gz.sha256"
       - uses: actions/upload-artifact@v4
