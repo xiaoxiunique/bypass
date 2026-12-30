@@ -124,6 +124,8 @@ next:          <下一步只读动作>
 
 目标：把浏览器里的动态状态，还原成浏览器之外的纯协议调用。
 
+Agent 侧：`web/startup` → `web/cookie-provenance` → `web/verifier-replay` → `web/delivery-gate`。
+
 步骤：
 
 1. **找真实请求**：区分页面壳、静态资源、埋点、业务 API。以实际 wire 为准，不以代码里写了什么为准。
@@ -140,6 +142,8 @@ next:          <下一步只读动作>
 ### 4.2 Android
 
 目标：先分清 Java/Kotlin 业务层与 Native 检测层，再决定动态还是静态路线。
+
+Agent 侧：`android/metadata-contract` → `android/java-layer` → `android/native-gates`。
 
 入口顺序：
 
@@ -173,6 +177,8 @@ Frida / 设备规则：
 
 目标：从 IPA/越狱设备得到可独立重放的认证或业务协议。
 
+Agent 侧：`ios/trigger-path` → `ios/auth-replay`。
+
 顺序：
 
 1. 读已有上下文、历史脚本、replay 结果、设备记录。
@@ -191,6 +197,8 @@ Frida / 设备规则：
 
 目标：先分流应用形态，再选工具链。
 
+Agent 侧：`macos/form-triage` → `macos/native` 或 `macos/electron`。
+
 1. 定位 `.app` / DMG，读 `Info.plist`、签名、架构、体积、资源。
 2. 分流：
    - `Contents/Resources/app.asar` → Electron。
@@ -205,6 +213,8 @@ Frida / 设备规则：
 
 ### 4.5 小程序 / 混合壳
 
+> 桌面微信（macOS）小程序默认走 4.5.1 的 **Clash/mihomo 进程规则 → mitmproxy** 路线；不要先改系统代理。
+
 1. 优先从桌面客户端容器或设备拉取包；记录路径、版本、appId。
 2. 解包后先看目录结构、入口、页面路由、请求封装、鉴权方式。
 3. 区分：无鉴权、登录态、签名、云函数、WebView 混合。
@@ -212,7 +222,131 @@ Frida / 设备规则：
 5. 需要抓 token 时，按本地授权环境操作；文档只写形态和占位符，不写真实值。
 6. 成果按 `<appId>_<name>` 归档，保留原始包与解包产物的路径说明。
 
+#### 4.5.1 桌面微信小程序（macOS）：Clash → mitmproxy
+
+桌面微信的小程序不在 `WeChat` 主进程里，而在 `WeChatAppEx` / `WeChatAppEx Helper` 中；系统代理会影响其他应用，也不保证被它采用。标准路线：
+
+```text
+WeChatAppEx Helper --(Clash PROCESS-PATH 规则)--> mitmproxy regular(127.0.0.1:8081) --> 上游
+```
+
+其他应用继续走 Clash 原规则，只有目标小程序容器进入 mitmproxy。
+
+Agent 侧的同一条路线内置为 `miniapp/capture` playbook；本节保留细节和踩坑。
+
+没有 Clash/mihomo 时，只能退到 mitmproxy `transparent` + pf（需要 root，且难以按进程收窄）或 Proxifier 这类按 App 代理工具；进程选择与收窄原则相同。
+
+**1. 先识别精确进程路径**
+
+```sh
+ps -axo pid=,ppid=,comm=,args= | rg 'WeChatAppEx|WeApp'
+```
+
+macOS 常见三套：`/Applications/WeChat.app`、`WeChat2.app`、`WeChat3.app`，helper 同名。不要用 `PROCESS-NAME,WeChatAppEx Helper`（会三套一起抓）；从 Clash 的 `/connections` 取 `metadata.processPath`：
+
+```sh
+curl -s --unix-socket <clash-socket> http://localhost/connections \
+  | jq -r '.connections[] | [.metadata.process,.metadata.processPath,.metadata.host] | @tsv'
+```
+
+**2. mitmproxy 侧**
+
+```sh
+mitmdump --listen-host 127.0.0.1 --listen-port 8081 \
+  --set confdir="$HOME/.mitmproxy" \
+  -w .bp/reverse/captures/<target>.flows -v
+```
+
+- CA 要能被 `WeChatAppEx` 信任；`~/.mitmproxy` 的 CA 实测可直接解 HTTP/2。不生效时按证书章节装 login/System keychain。
+- 日志出现 `GET/POST ... HTTP/2.0` 才算解密成功；只有 CONNECT/TCP 行说明没解开（CA、pinning 或过滤规则问题）。
+- `-v` 会把请求行、query（可能含 `c`/`sign`）和请求头（`sgcookie`/`x-smallstc` 等）原样打到 stderr；重定向到文件时按凭据处理，`0600`，抓完删除。`-w` 的 flow 同样敏感。
+- WebSocket 在 `-v` 里只打印 `WebSocket text message`，不含 payload；看帧内容要读 flow 的 `websocket.messages` 或用 addon。
+
+**3. Clash 侧：长期用持久化 profile，一次性抓包优先临时规则**
+
+Clash Verge Rev 的 proxies 增强（`profiles/<proxies>.yaml`）：
+
+```yaml
+prepend:
+  - name: bp-mitm
+    type: http
+    server: 127.0.0.1
+    port: 8081
+```
+
+rules 增强（`profiles/<rules>.yaml`）最前面：
+
+```yaml
+prepend:
+  - 'PROCESS-PATH,<metadata.processPath>,bp-mitm'
+  # ...原有 prepend 规则...
+```
+
+规则必须在 `MATCH`、所有 `DIRECT` 和域名规则之前。应用 profile 后 Clash 会重新生成配置。
+
+> 改 profile 或热加载都会让 mihomo 重建配置，可能瞬时断连（TUN/DNS 重建）。一次性任务优先用下面的临时规则，抓完立刻恢复并验证连通性；不要把调试规则长期留在 profile 里。
+
+临时验证（不落 profile）：备份当前 `clash-verge.yaml`，用 `yq` 在最前面插入 `bp-mitm` 和规则，再通过 mihomo external controller 热加载：
+
+```sh
+jq -Rs '{payload: .}' /tmp/clash-modified.yaml > /tmp/reload.json
+curl -X PUT --unix-socket <clash-socket> 'http://localhost/configs?force=true' \
+  -H 'content-type: application/json' -d @/tmp/reload.json
+```
+
+验证：
+
+```sh
+curl -s --unix-socket <clash-socket> http://localhost/rules | jq -r '.rules[0]'
+curl -s --unix-socket <clash-socket> http://localhost/connections \
+  | jq -r '.connections[] | select((.metadata.process // "")|test("WeChatAppEx")) | [.metadata.host,(.chains|join(">"))] | @tsv'
+```
+
+**4. 旧连接不会迁移**
+
+规则生效前建立的连接保持原链路。二选一：
+
+- 关掉小程序再重开；
+- 只删除目标进程的旧连接：`DELETE /connections/<id>`（先按 `metadata.process` 过滤）。
+
+**5. 只抓一个小程序**
+
+进程路径只圈到“这个微信实例的小程序容器”；同一容器里的预加载/其他小程序可能共用 NetworkService。再用以下任一条件收窄：
+
+- `Referer: https://servicewechat.com/<appid>/...`
+- URL/query 里的 `appId` / `mini_app_id`
+- 业务域名（如 `goofish.com`、`taobao.com`、`mmstat.com`；`servicewechat.com` 是共用域名，单靠它不够）
+
+用 mitmproxy addon 按这些字段过滤；不要用负向 `ignore_hosts`（见下）。
+
+**6. 硬坑**
+
+1. **TUN fake-ip 与 `ignore_hosts`**：mihomo TUN 下目标 IP 是 `198.18.x.x`；`ignore_hosts='^(?!target\.com$).*$'` 会连 IP 一起匹配，目标被当成 TCP 透传。要么全解密 + addon 过滤，要么用 `allow_hosts` 白名单，不要用负向 ignore。
+2. **旧连接不迁移**：必须重开目标或删除目标连接。
+3. **进程名重名**：三套微信的 `WeChatAppEx Helper` 同名，必须 `PROCESS-PATH`。
+4. **证书/pinning**：微信自有域名可能 pin，业务域名一般可解；TLS 握手失败先归类为 pinning，不要反复重试。
+5. **WebSocket**：`wss-*.dingtalk.com` 这类 101 升级会落成 WebSocket flow；ACCS 的 `.../accs/auth` 也是 101。看 `websocket.messages`，不要只找 HTTP。
+6. **敏感数据**：`accessToken`/`refreshToken`/`sgcookie`/`bx-ua`/`x-ticid`/`openId`/`unionId`/`sign` 都是凭据或标识；捕获文件 0600，只放 `.bp/reverse/captures/` 或 git-ignore 目录，交付物用占位符。
+7. **清理**：抓完恢复 Clash 原配置（首条规则、代理组选择）、停 mitmproxy、删除临时配置/日志（它们含代理凭据和 token）；保留的 flow 必须 0600。
+
+**7. 抓包之后：边界与凭据**
+
+- 本节只覆盖“把流量抓下来”。登录态、token 形态、RPC 重放和发送协议属于账号/业务语义，按需另建私有记录；交付文档只写字段形态和占位符。
+- flow 和 `-v` 日志里能直接还原 `c`、`sgcookie`、`x-smallstc`、`bx-ua` 等凭据；要长期复用就抽成 `0600` 状态文件，打印只留长度/哈希/布尔值。
+- 删除 flow/日志前先确认没有别的用途；这两类文件都按凭据管理。
+
+**8. 收尾检查单**
+
+1. 目标业务的 HTTP/2 请求和 101 WebSocket 都已落进 flow，且能定位到 `websocket.messages`。
+2. 过滤条件只命中目标 appId / 业务域，未误抓同容器里的其他小程序。
+3. Clash 已恢复：`/rules` 首条不是 `bp-mitm`，代理组选择回到原值。
+4. mitmproxy 已停：`nc -z 127.0.0.1 8081` 失败。
+5. 保留的 flow / `-v` 日志为 `0600`；临时配置和脚本已删。
+6. `ANALYSIS.md` 记录了 appId、版本、进程路径和 capture 路径（不含真实 token）。
+
 ### 4.6 通用二进制 / 脚本
+
+Agent 侧：`binary/generic`。
 
 1. 先盘点：架构、ABI、导入导出、section、字符串、配置、资源。
 2. 再定位：入口、初始化、网络、加密、授权、更新、插件。
@@ -232,7 +366,7 @@ Frida / 设备规则：
   - `frida-server`、`iproxy`、`mitmproxy` 等常驻伴随进程用 `bash` 的 `run_in_background` + `until_output` / `keep_alive` 管理，禁止 `sleep` 轮询；
   - `rebuild` / `verify` 阶段离线脚本回归优先配合 `/goal --verify "<cmd>"`。
 - 临时文件：优先放项目内 git-ignore 目录或系统临时目录；分析产物与交付物分开。
-- 代理/证书：抓包前检查残留，抓完清理；不把调试代理变成交付依赖。
+- 代理/证书：抓包前检查残留，抓完清理；不把调试代理变成交付依赖。桌面微信小程序默认 Clash 进程规则 → mitmproxy（4.5.1），抓完恢复 Clash 原配置并停掉 mitmproxy。
 - 日志：只摘决定性行；大日志落文件并给路径；不贴全量日志。
 - 脱敏：token、cookie、设备号、手机号、邮箱、私钥、内部端点，一律用占位符或指向本地捕获文件。
 
@@ -389,7 +523,7 @@ Frida / 设备规则：
 
 Reverse Mode 默认关闭，对普通编码模式零开销、零注入。仅在 `bp --reverse` 或 TUI `/reverse` 显式激活时启用。内置通用 playbook 随 bp 二进制发布，不依赖外部安装。
 
-### 12.1 目录（首批 12 篇，与 manifest 严格 1:1 对齐）
+### 12.1 目录（首批 16 篇，与 manifest 严格 1:1 对齐）
 
 ```text
 crates/bp-tools/playbooks/reverse/
@@ -402,6 +536,7 @@ crates/bp-tools/playbooks/reverse/
 │   ├── verifier-replay.md
 │   └── delivery-gate.md
 ├── android/
+│   ├── java-layer.md
 │   ├── native-gates.md
 │   └── metadata-contract.md
 ├── ios/
@@ -409,8 +544,12 @@ crates/bp-tools/playbooks/reverse/
 │   └── auth-replay.md
 ├── macos/
 │   ├── form-triage.md
+│   ├── native.md
 │   └── electron.md
+├── binary/
+│   └── generic.md
 └── miniapp/
+    ├── capture.md
     └── extract.md
 ```
 

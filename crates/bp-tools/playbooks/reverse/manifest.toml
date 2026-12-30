@@ -98,3 +98,35 @@ phase = "recon"
 title = "Miniapp package extraction and backend boundary check"
 path = "miniapp/extract.md"
 tags = ["miniapp", "extract", "cloud", "auth"]
+
+[[playbook]]
+id = "miniapp/capture"
+platform = "miniapp"
+phase = "recon"
+title = "Desktop WeChat miniapp traffic capture with Clash and mitmproxy"
+path = "miniapp/capture.md"
+tags = ["miniapp", "mitm", "capture", "clash", "traffic", "websocket"]
+
+[[playbook]]
+id = "android/java-layer"
+platform = "android"
+phase = "recon"
+title = "Android app layer: manifest, components, and network stack"
+path = "android/java-layer.md"
+tags = ["android", "apk", "java", "kotlin", "network", "signing"]
+
+[[playbook]]
+id = "macos/native"
+platform = "macos"
+phase = "map"
+title = "macOS native and hybrid app protocol mapping and replay"
+path = "macos/native.md"
+tags = ["macos", "native", "swift", "protocol", "replay", "tauri"]
+
+[[playbook]]
+id = "binary/generic"
+platform = "binary"
+phase = "recon"
+title = "Generic binary and script intake, mapping, and patch delivery"
+path = "binary/generic.md"
+tags = ["binary", "mach-o", "elf", "patch", "script"]

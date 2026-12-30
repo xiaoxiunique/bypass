@@ -16,3 +16,4 @@
 - Patch where the check actually lives (target `.so` or dumped image)—never patch system libraries as a lazy workaround.
 - Every patch must include evidence (`E1`/`E3`), exact offset/version, and a tested rollback path.
 - After 3 consecutive dynamic failures on the same `.so`/chain, stop layering hooks and return to static analysis (`reverse(action="record_attempt", ...)` enforces this).
+- If attach/spawn is killed quickly, evaluate a more stable injection path; record the behavioral difference and a rollback before changing approach.

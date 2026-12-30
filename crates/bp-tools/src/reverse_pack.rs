@@ -324,9 +324,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_pack_has_12_clean_sanitized_playbooks() {
+    fn builtin_pack_is_clean_and_sanitized() {
         assert_eq!(PACK_NAME, "reverse");
-        assert_eq!(BUILTIN_PLAYBOOKS.len(), 12);
+        assert_eq!(BUILTIN_PLAYBOOKS.len(), 16);
         let forbidden = [
             "/Users/",
             "/home/",
