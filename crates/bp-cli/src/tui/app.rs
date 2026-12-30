@@ -1675,6 +1675,7 @@ impl App {
                 | "budget"
                 | "cache"
                 | "reverse"
+                | "audit"
                 | "auto"
                 | "summary"
                 | "side"
@@ -1727,6 +1728,7 @@ impl App {
             "budget" => self.budget_command(&arg),
             "cache" => self.notice(self.cache.xray()),
             "reverse" => self.reverse_command(&arg),
+            "audit" => self.audit_command(&arg),
             "auto" => self.auto_command(&arg),
             "side" | "btw" => self.side_command(&arg),
             "ps" => self.ps(),
@@ -2574,6 +2576,55 @@ impl App {
                 question.trim(),
             ));
         }
+    }
+
+    fn audit_command(&mut self, arg: &str) {
+        let mode = arg.trim().to_ascii_lowercase();
+        let with_ai = matches!(mode.as_str(), "ai" | "--ai");
+        if !mode.is_empty() && !with_ai {
+            return self.notice(format!("Usage: /audit [ai] (got `{mode}`)"));
+        }
+        if with_ai && (self.running() || self.goal_driving()) {
+            return self.notice("`/audit ai` cannot start while another turn is running; run `/audit` for the offline report or wait until idle.");
+        }
+        if with_ai {
+            // Force read-only Plan Mode so the AI triage cannot mutate host files.
+            self.set_plan(true);
+            self.notice("⛨ Running offline host security & AI supply-chain audit (read-only Plan Mode ON for AI triage)…");
+        } else {
+            self.notice("⛨ Running offline host security & AI supply-chain audit (0 tokens, read-only)…");
+        }
+        let h = self.handle.clone();
+        let jobs = self.jobs.clone();
+        tokio::spawn(async move {
+            let res = tokio::task::spawn_blocking(crate::audit::run_audit)
+                .await
+                .map_err(|e| format!("audit task failed: {e}"))
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            match res {
+                Ok(report) => {
+                    if with_ai {
+                        h.emit(AgentEvent::Notice {
+                            message: format!(
+                                "⛨ Offline audit finished ({} HIGH, {} MED, {} LOW). Sending redacted report for read-only AI triage…",
+                                report.summary.high, report.summary.medium, report.summary.low
+                            ),
+                        });
+                        let _ = jobs.send(Job::Prompt(PendingInput::new(report.render_ai_prompt())));
+                    } else {
+                        h.emit(AgentEvent::Notice {
+                            message: format!(
+                                "{}\n\nTip: run `/audit ai` for read-only AI triage, or `/reverse on` to inspect any suspicious binary.",
+                                report.render_text()
+                            ),
+                        });
+                    }
+                }
+                Err(e) => h.emit(AgentEvent::Notice {
+                    message: format!("⛨ Audit failed: {e}"),
+                }),
+            }
+        });
     }
 
     fn reverse_command(&mut self, arg: &str) {
@@ -4323,7 +4374,7 @@ fn export_to(id: &str, cwd: &std::path::Path, file: &str) -> anyhow::Result<std:
 pub const SUMMARY_ROWS: usize = 10;
 
 const KNOWN: &[&str] = &[
-    "loop", "reverse", "tui", "oracle", "memory", "ps", "kill", "side", "btw", "ask", "summary", "auto",
+    "loop", "reverse", "audit", "tui", "oracle", "memory", "ps", "kill", "side", "btw", "ask", "summary", "auto",
     "agents", "agent", "mcp", "goal", "budget", "cache", "help", "quit", "exit", "plan", "build", "undo", "redo",
     "compact", "model", "thinking", "clear", "status", "sessions", "new", "resume", "rename",
     "export",
@@ -4538,6 +4589,7 @@ fn arg_choices(cmd: &str) -> &'static [(&'static str, &'static str)] {
         ],
         "goal" => &[("clear", "drop the goal"), ("--verify", "deterministic shell command check")],
         "budget" => &[("off", "remove USD spend cap")],
+        "audit" => &[("ai", "run offline audit and hand redacted findings to the model in read-only Plan Mode")],
         "reverse" => &[
             ("on", "enable Reverse Mode (Startup Gate + evidence + playbooks)"),
             ("off", "disable Reverse Mode"),
@@ -4603,6 +4655,11 @@ pub const COMMANDS: &[Command] = &[
         name: "reverse",
         arg: Some("[on|off|status|pack|setup web|doctor]"),
         about: "toggle Reverse Mode, inspect packs, or install/hot-load Web Reverse MCPs",
+    },
+    Command {
+        name: "audit",
+        arg: Some("[ai]"),
+        about: "local-first host security & AI/MCP/Skill supply-chain audit (read-only, 0 tokens offline)",
     },
     Command {
         name: "auto",
@@ -4804,7 +4861,7 @@ mod tests {
         );
         let names = |app: &App| app.menu().into_iter().map(|m| m.name).collect::<Vec<_>>();
         app.input.set("au");
-        assert_eq!(names(&app), ["auto"]);
+        assert_eq!(names(&app), ["audit", "auto"]);
         assert_eq!(app.bare_command(), None, "a prefix is not a command");
         app.input.set("auto ");
         assert_eq!(names(&app), ["auto stop", "auto add"]);
@@ -4842,7 +4899,7 @@ mod tests {
         );
         // A space an input method put first changes nothing.
         app.input.set(" au");
-        assert_eq!(names(&app), ["auto"]);
+        assert_eq!(names(&app), ["audit", "auto"]);
         app.input.set(" auto stop");
         assert_eq!(app.bare_command().as_deref(), Some("/auto stop"));
         app.input.set(" /thinking h");

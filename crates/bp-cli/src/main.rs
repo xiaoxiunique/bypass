@@ -1,3 +1,4 @@
+mod audit;
 mod child;
 mod features;
 mod goal;
@@ -91,6 +92,18 @@ enum Cmd {
     Reverse {
         #[command(subcommand)]
         cmd: ReverseCmd,
+    },
+    /// Local-first host security & AI/MCP/Skill supply-chain audit (read-only, zero secret reads)
+    Audit {
+        /// Output machine-readable JSON report
+        #[arg(long)]
+        json: bool,
+        /// Feed the redacted report to an LLM for read-only triage and remediation ranking
+        #[arg(long, conflicts_with = "json")]
+        ai: bool,
+        /// Override model when running with `--ai`
+        #[arg(long)]
+        model: Option<String>,
     },
 }
 
@@ -352,7 +365,8 @@ fn run_cmd(cmd: Cmd) -> Result<i32> {
         | Cmd::Prompt { .. }
         | Cmd::Login { .. }
         | Cmd::Logout { .. }
-        | Cmd::Reverse { .. } => unreachable!("handled in subcommand"),
+        | Cmd::Reverse { .. }
+        | Cmd::Audit { .. } => unreachable!("handled in subcommand"),
         Cmd::Sessions(args) => match args.action {
             None => sessions::cmd_sessions_list(args.all, args.n)?,
             Some(SessionsAction::Search { query, all, n }) => {
@@ -615,6 +629,26 @@ async fn subcommand(cmd: Cmd) -> Result<i32> {
                 println!("{}", reverse_setup::doctor(&browser_url)?);
             }
         },
+        Cmd::Audit { json, ai, model } => {
+            let report = tokio::task::spawn_blocking(audit::run_audit).await??;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if ai {
+                let prompt = report.render_ai_prompt();
+                let opts = setup::SetupOptions {
+                    cwd: std::env::current_dir()?,
+                    model,
+                    no_session: true,
+                    interactive: false,
+                    read_only: false,
+                    plan_mode: true,
+                    ..Default::default()
+                };
+                return print_mode(opts, prompt, false).await;
+            } else {
+                println!("{}", report.render_text());
+            }
+        }
     }
     Ok(0)
 }
@@ -686,6 +720,7 @@ async fn run(cli: Cli) -> Result<i32> {
         ask_user: cli.rpc,
         read_only: false,
         reverse_mode: cli.reverse,
+        plan_mode: false,
     };
     let code = if cli.rpc {
         let built = setup::build(&opts)?;

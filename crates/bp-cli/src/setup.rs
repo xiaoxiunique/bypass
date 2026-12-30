@@ -37,6 +37,8 @@ pub struct SetupOptions {
     pub read_only: bool,
     /// Start in Reverse Mode (`--reverse`).
     pub reverse_mode: bool,
+    /// Start in read-only Plan Mode (blocks write/edit/apply_patch).
+    pub plan_mode: bool,
 }
 
 pub struct Built {
@@ -388,6 +390,9 @@ pub fn build(o: &SetupOptions) -> Result<Built> {
         }
     }
     let modes = builtins.modes.clone();
+    if o.plan_mode {
+        modes.set(bp_tools::mode::Mode::Plan);
+    }
     let mut hooks = builtins.hooks;
     hooks.push(Arc::new(DateNote { started: session_date.clone() }));
     if !o.no_tools && !o.read_only {

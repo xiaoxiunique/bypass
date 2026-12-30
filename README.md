@@ -177,6 +177,7 @@ bp --rpc                                                # JSONL stdio runtime fo
 | `/compact` · `/export [file]` | In-place cached compaction and Markdown export |
 | `/plan` · `/build` · `/review` · `/oracle` | Plan mode, read-only diff review, stronger-model second opinion |
 | `/reverse [on\|off\|status\|pack]` | Reverse Mode: Startup Gate, graded evidence, circuit breaker, playbooks |
+| `bp audit` · `/audit` | Check the host and local MCP, Skill and Hook configurations. Use `bp audit --json` for a local report or `/audit ai` to send the report to a model for triage. |
 | `/mcp` · `/agents` · `/ps` · `/tui` | Toggle MCP servers, manage background subagents/terminals, configure TUI |
 | `/init` · `/features` · `/memory` | Generate `AGENTS.md`, index project features, inspect per-project memory |
 
