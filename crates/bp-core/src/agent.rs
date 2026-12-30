@@ -81,6 +81,9 @@ pub struct UndoRecord {
     leaf: Option<String>,
     /// The turn's messages, kept for redo.
     removed: Vec<(Message, Option<String>)>,
+    /// The complete branch includes the snapshot, TurnEnd and run receipt
+    /// that follow the last assistant message.
+    redo_leaf: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -101,6 +104,7 @@ pub struct Sent {
     /// The messages as sent: history (transformed by hooks), then the
     /// request's own tail.
     pub context: Arc<Vec<Message>>,
+    pub budget: Arc<crate::budget::Budget>,
     pub client: reqwest::Client,
     pub session_id: String,
     /// Raised with every request and at every turn's end.
@@ -182,6 +186,15 @@ impl Handle {
         *self.parent_cancel.lock().unwrap() = Some(token);
         if cancelled {
             self.abort();
+        }
+    }
+
+    /// Cancel the active turn without retaining the handle (and its hooks)
+    /// in the shared budget's callback.
+    pub fn abort_signal(&self) -> impl Fn() + Send + Sync + 'static {
+        let cancel = Arc::downgrade(&self.cancel);
+        move || {
+            if let Some(c) = cancel.upgrade() { c.lock().unwrap().cancel(); }
         }
     }
 
@@ -275,6 +288,10 @@ impl Handle {
         });
     }
 
+    pub fn recording_failed(&self) -> bool {
+        self.session_failed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Name the session: recorded (the newest title wins in the lists) and
     /// told to the UI. `source` is `auto` or `user`.
     pub fn set_title(&self, title: &str, source: &str) {
@@ -339,6 +356,7 @@ pub struct Agent {
     last_ctx: Option<(u64, usize)>,
     pub snapshots: Option<crate::snapshot::Snapshots>,
     title_prompt: Option<String>,
+    title_task: Option<tokio::task::JoinHandle<()>>,
     /// Tree before the current turn's first change.
     turn_before: Option<String>,
     turn_mark: (usize, Option<String>),
@@ -349,6 +367,7 @@ pub struct Agent {
     state_tx: watch::Sender<SessionState>,
     pub session_id: String,
     turn_seq: u64,
+    steps_total: u64,
     /// The prompt-cache key when it is not this session's id (a fork
     /// shares its parent's).
     pub cache_key: Option<String>,
@@ -410,6 +429,7 @@ impl Agent {
             last_ctx: None,
             snapshots: s.snapshots,
             title_prompt: s.title_prompt,
+            title_task: None,
             turn_before: None,
             turn_mark: (0, None),
             undo: Vec::new(),
@@ -419,6 +439,7 @@ impl Agent {
             state_tx,
             session_id,
             turn_seq: 0,
+            steps_total: 0,
             cache_key: None,
             request_tools: None,
             noted_prefix: None,
@@ -519,6 +540,37 @@ impl Agent {
 
     pub fn handle(&self) -> Handle {
         self.handle.clone()
+    }
+
+    /// Counters survive context compaction. A client may take a difference
+    /// across several turns (queued prompts, supervision and child delivery).
+    pub fn counters(&self) -> (u64, u64) {
+        (self.turn_seq, self.steps_total)
+    }
+
+    pub fn changes(&self) -> &[UndoRecord] {
+        &self.undo
+    }
+
+    /// Restore a checked subset of the most recent file change, keeping
+    /// conversation history. A subsequent undo skips the restored files.
+    pub async fn restore_files(&mut self, files: Vec<String>) -> Result<Vec<String>, String> {
+        let rec = self.undo.last().ok_or("nothing to restore")?;
+        if files.is_empty() || files.iter().any(|f| !rec.files.contains(f)) {
+            return Err("select files from the latest diff".into());
+        }
+        let (before, after) = (rec.before.clone(), rec.after.clone());
+        let s = self.snapshots.clone().ok_or("snapshots are off")?;
+        let files = tokio::task::spawn_blocking(move || {
+            s.restore_checked(&before, &after, &files)?;
+            Ok::<_, anyhow::Error>(files)
+        }).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+        let rec = self.undo.last_mut().unwrap();
+        rec.files.retain(|p| !files.contains(p));
+        if rec.files.is_empty() { self.undo.pop(); }
+        self.redo.clear();
+        self.handle.append_custom("restore_files", serde_json::json!({"files": files}));
+        Ok(files)
     }
 
     /// The HTTP client, for side calls on the session's models.
@@ -651,6 +703,7 @@ impl Agent {
                     .clone()
                     .unwrap_or_else(|| self.model.clone());
                 compact::summarize_text(
+                    &self.env.budget,
                     &self.client,
                     &model,
                     prev.as_deref(),
@@ -720,7 +773,7 @@ impl Agent {
             max_tokens: Some(crate::compact::IN_PLACE_MAX_TOKENS),
         };
         let mut on = |_d: bp_types::Delta| {};
-        let r = bp_llm::stream(&self.client, &self.model, &req, cancel, None, &mut on)
+        let r = self.env.budget.stream(&self.client, &self.model, &req, cancel, None, &mut on)
             .await
             .map_err(|e| e.to_string())?;
         let text = r.message.text().trim().to_string();
@@ -812,9 +865,14 @@ impl Agent {
         }
         let mut guard = RunningGuard::new(self.handle.inbox.clone());
         let mut out = self.run_turn_inner(input, false).await;
+        let mut incomplete = None;
         while out.reason != TurnEndReason::Aborted {
+            if out.reason != TurnEndReason::Stop { incomplete.get_or_insert(out.reason); }
             let Some(next) = self.handle.inbox.next_turn_input_or_idle() else {
                 guard.disarm();
+                // A later queued reply cannot turn a failed submission
+                // into a successful receipt for a scheduler or RPC host.
+                if let Some(reason) = incomplete { out.reason = reason; }
                 return out;
             };
             self.handle.emit_pending();
@@ -1109,6 +1167,7 @@ impl Agent {
         }
         self.record_snapshot().await;
         let duration_ms = started.elapsed().as_millis() as u64;
+        self.steps_total += u64::from(step);
         self.persist(EntryBody::TurnEnd {
             reason,
             steps: step,
@@ -1155,6 +1214,7 @@ impl Agent {
             tools: req.tools.clone(),
             thinking: req.thinking,
             context,
+            budget: self.env.budget.clone(),
             client: self.client.clone(),
             session_id: self
                 .cache_key
@@ -1211,7 +1271,7 @@ impl Agent {
             self.emit(AgentEvent::MessageStart {
                 role: Role::Assistant,
             });
-            let r = bp_llm::stream(
+            let r = self.env.budget.stream(
                 &self.client,
                 &req.model,
                 &Request {
@@ -1359,8 +1419,18 @@ impl Agent {
         }
     }
 
+    /// Do not let a late title hold a closed session lock or charge the next run.
+    pub async fn settle_title(&mut self) {
+        if let Some(mut task) = self.title_task.take() {
+            if tokio::time::timeout(Duration::from_millis(250), &mut task).await.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+    }
+
     /// Title the session from its first message, in the background.
-    fn spawn_title(&self, system: String, first: String) {
+    fn spawn_title(&mut self, system: String, first: String) {
         if self.handle.session.is_none() {
             return;
         }
@@ -1370,9 +1440,10 @@ impl Agent {
             .clone()
             .unwrap_or_else(|| self.model.clone());
         let client = self.client.clone();
+        let budget = self.env.budget.clone();
         let events = self.handle.events.clone();
         let sid = self.session_id.clone();
-        tokio::spawn(async move {
+        self.title_task = Some(tokio::spawn(async move {
             let msgs = [Message::user(first.chars().take(4000).collect::<String>())];
             let cancel = CancellationToken::new();
             let mut on = |_d: bp_types::Delta| {};
@@ -1384,7 +1455,7 @@ impl Agent {
                 session_id: Some(&sid),
                 max_tokens: Some(100),
             };
-            let Ok(r) = bp_llm::stream(&client, &model, &req, &cancel, None, &mut on).await else {
+            let Ok(r) = budget.stream(&client, &model, &req, &cancel, None, &mut on).await else {
                 return;
             };
             let title: String = r
@@ -1406,7 +1477,7 @@ impl Agent {
                 source: "auto".into(),
             });
             let _ = events.send(AgentEvent::Title { title });
-        });
+        }));
     }
 
     /// Before the first tool that may change files, record the tree.
@@ -1451,6 +1522,7 @@ impl Agent {
             msg_len,
             leaf,
             removed: Vec::new(),
+            redo_leaf: None,
         });
         self.redo.clear();
     }
@@ -1472,6 +1544,7 @@ impl Agent {
                 msg_len,
                 leaf: p.leaf_before,
                 removed: Vec::new(),
+                redo_leaf: None,
             });
         }
     }
@@ -1479,11 +1552,11 @@ impl Agent {
     /// Undo the last turn that changed files: restore them and rewind the
     /// conversation to before it (a fork; `redo` brings it back).
     pub async fn undo(&mut self) -> Result<Vec<String>, String> {
-        let Some((tree, files)) = self.undo.last().map(|r| (r.before.clone(), r.files.clone())) else {
+        let Some((tree, expected, files)) = self.undo.last().map(|r| (r.before.clone(), r.after.clone(), r.files.clone())) else {
             return Err("nothing to undo".into());
         };
         let s = self.snapshots.clone().ok_or("snapshots are off")?;
-        tokio::task::spawn_blocking(move || s.restore(&tree, &files))
+        tokio::task::spawn_blocking(move || s.restore_checked(&tree, &expected, &files))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
@@ -1495,6 +1568,7 @@ impl Agent {
         if let Some(sess) = &self.handle.session {
             // A marker on the restored branch, so a resume lands there too.
             let mut s = sess.lock().unwrap();
+            rec.redo_leaf = s.leaf.clone();
             s.set_leaf(rec.leaf.clone());
             let result = s.append(EntryBody::Custom {
                 kind: "undo".into(),
@@ -1516,17 +1590,17 @@ impl Agent {
     }
 
     pub async fn redo(&mut self) -> Result<Vec<String>, String> {
-        let Some((tree, files)) = self.redo.last().map(|r| (r.after.clone(), r.files.clone())) else {
+        let Some((tree, expected, files)) = self.redo.last().map(|r| (r.after.clone(), r.before.clone(), r.files.clone())) else {
             return Err("nothing to redo".into());
         };
         let s = self.snapshots.clone().ok_or("snapshots are off")?;
-        tokio::task::spawn_blocking(move || s.restore(&tree, &files))
+        tokio::task::spawn_blocking(move || s.restore_checked(&tree, &expected, &files))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
         let mut rec = self.redo.pop().unwrap();
         let removed = std::mem::take(&mut rec.removed);
-        let last_id = removed.iter().rev().find_map(|(_, id)| id.clone());
+        let last_id = rec.redo_leaf.take().or_else(|| removed.iter().rev().find_map(|(_, id)| id.clone()));
         for (m, id) in removed {
             self.messages.push(m);
             self.msg_ids.push(id);

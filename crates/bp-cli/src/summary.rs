@@ -104,7 +104,7 @@ pub fn spawn(handle: Handle, state: Shared) -> tokio::task::JoinHandle<()> {
             msgs.push(Message::user(ASK));
             let req = Request { system: &sent.system, messages: &msgs, tools: &sent.tools, thinking: sent.thinking, session_id: Some(&sent.session_id), max_tokens: Some(4000) };
             let mut on = |_d: bp_types::Delta| {};
-            let r = bp_llm::stream(&sent.client, &sent.model, &req, &cancel, None, &mut on).await;
+            let r = sent.budget.stream(&sent.client, &sent.model, &req, &cancel, None, &mut on).await;
             let mut s = state.lock().unwrap();
             if cancel.is_cancelled() {
                 continue;

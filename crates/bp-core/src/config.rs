@@ -133,6 +133,8 @@ pub struct Config {
     /// `/auto`'s budget: instructions its supervisor sends before it stops (100).
     pub auto_max_turns: Option<u32>,
     pub instant_interrupt: Option<bool>,
+    /// Require separate Git checkouts for general, fork and writable agents.
+    pub isolate_agents: Option<bool>,
     pub doom_loop_threshold: Option<u32>,
     /// Offer the skills found in the usual folders (default on).
     pub skills: Option<bool>,
@@ -340,6 +342,7 @@ impl Config {
             max_steps,
             auto_max_turns,
             instant_interrupt,
+            isolate_agents,
             doom_loop_threshold,
             format,
             opencode_import,

@@ -9,6 +9,7 @@
 //!   the push — or stops when the goal is reached or only the user can
 //!   decide what comes next. Without a goal it keeps the work going.
 
+use crate::execution::{Background, End, Status, Verification};
 use bp_core::agent::TurnOutcome;
 use bp_core::session::{Entry, EntryBody};
 use bp_core::{Agent, PendingInput};
@@ -63,6 +64,8 @@ pub struct Goal {
     /// A non-zero exit skips the LLM judge and feeds the command's error tail
     /// straight into the next turn.
     pub verify: Option<String>,
+    pub verify_timeout_secs: u64,
+    pub turn_limit: Option<u32>,
     pub turns: u32,
     pub tokens: u64,
     pub started: Instant,
@@ -89,18 +92,23 @@ pub struct RestoredGoal {
 
 impl Goal {
     pub fn new(condition: &str) -> Self {
-        Goal { mode: Mode::Goal, condition: condition.trim().to_string(), verify: None, turns: 0, tokens: 0, started: Instant::now(), last_reason: None, checks: Default::default(), checking: false, cancel: CancellationToken::new(), paused: false, notes: Vec::new() }
+        Goal { mode: Mode::Goal, condition: condition.trim().to_string(), verify: None, verify_timeout_secs: 180, turn_limit: None, turns: 0, tokens: 0, started: Instant::now(), last_reason: None, checks: Default::default(), checking: false, cancel: CancellationToken::new(), paused: false, notes: Vec::new() }
     }
 
     /// Parse `/goal [--verify "<cmd>"] [condition]` (supports `--verify` anywhere).
     pub fn parse(input: &str) -> Result<Self, String> {
         let s = input.trim();
-        let (verify, rest) = extract_verify_flag(s)?;
+        let (verify, rest) = extract_option(s, "--verify")?;
+        let (timeout, rest) = extract_option(&rest, "--verify-timeout")?;
+        let (turns, rest) = extract_option(&rest, "--max-turns")?;
+        if timeout.is_some() && verify.is_none() { return Err("--verify-timeout requires --verify".into()); }
+        let verify_timeout_secs = timeout.as_deref().map(parse_timeout).transpose()?.unwrap_or(180);
+        let turn_limit = turns.as_deref().map(|n| n.parse::<u32>().ok().filter(|&v| v > 0).ok_or("--max-turns requires a positive integer")).transpose()?;
         let condition = rest.trim().to_string();
         if verify.is_none() && condition.is_empty() {
             return Err("provide a goal condition or `--verify \"<command>\"`".into());
         }
-        Ok(Goal { verify, condition, ..Goal::new("") })
+        Ok(Goal { verify, condition, verify_timeout_secs, turn_limit, ..Goal::new("") })
     }
 
     /// The first prompt sent to the agent when this goal begins.
@@ -144,6 +152,8 @@ impl Goal {
             "mode": if self.mode == Mode::Auto { "auto" } else { "goal" },
             "condition": self.condition,
             "verify": self.verify,
+            "verify_timeout_secs": self.verify_timeout_secs,
+            "turn_limit": self.turn_limit,
             "turns": self.turns,
             "notes": self.notes,
             "paused": self.paused || phase == "pause",
@@ -176,6 +186,8 @@ impl Goal {
             _ => return None,
         };
         goal.verify = state["verify"].as_str().map(str::to_string);
+        goal.verify_timeout_secs = state["verify_timeout_secs"].as_u64().filter(|n| *n > 0).unwrap_or(180);
+        goal.turn_limit = state["turn_limit"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 0);
         goal.turns = u32::try_from(state["turns"].as_u64()?).ok()?;
         goal.notes = path.iter().rev().find_map(|e| match &e.body {
             EntryBody::Custom { kind, data } if kind == "pursuit_notes" => serde_json::from_value(data["notes"].clone()).ok(),
@@ -212,17 +224,16 @@ impl Goal {
     }
 
     pub fn max_turns(&self) -> u32 {
-        match self.mode {
+        self.turn_limit.unwrap_or_else(|| match self.mode {
             Mode::Goal => MAX_TURNS,
             Mode::Auto => auto_max_turns(),
-        }
+        })
     }
 }
 
 /// What one decision says to do next.
 enum Step {
-    /// Stop: the goal is reached (`true`) or it should not go on (`false`).
-    End(bool, String),
+    End(Status, String),
     /// Go on with this prompt; the reason is kept for `/goal` and `/auto`.
     Next(String, String),
 }
@@ -246,32 +257,31 @@ Answer with one JSON object and nothing else:
 - not_met: say concretely what is still missing or unverified. The agent reads this as its next instruction.
 - impossible: only when the condition cannot be satisfied: it contradicts itself, or needs access, credentials or decisions only the user has.";
 
-/// After a turn: judge the goal and keep going until it is met, found
-/// impossible, cleared, or a turn fails or is interrupted. `next_user`
-/// yields a message the user sent meanwhile, which goes first. True when
-/// the goal ended met.
-pub async fn pursue(agent: &mut Agent, goal: &SharedGoal, out: TurnOutcome, mut next_user: impl FnMut() -> Option<PendingInput>) -> bool {
-    pursue_inner(agent, goal, out, &mut next_user, true).await
-}
-
-pub async fn resume_check(agent: &mut Agent, goal: &SharedGoal, out: TurnOutcome, mut next_user: impl FnMut() -> Option<PendingInput>) -> bool {
-    pursue_inner(agent, goal, out, &mut next_user, false).await
-}
-
-async fn pursue_inner(
+/// Include background children in each work/verify cycle. A restored
+/// check reuses its turn count and doesn't repeat the previous input.
+pub(crate) async fn pursue_inner(
     agent: &mut Agent,
     goal: &SharedGoal,
     mut out: TurnOutcome,
     next_user: &mut impl FnMut() -> Option<PendingInput>,
     mut count_turn: bool,
-) -> bool {
-    let say = |agent: &Agent, m: String| {
-        let _ = agent.handle().events.send(AgentEvent::Notice { message: m });
+    bg: &mut Background,
+) -> End {
+    let say = |agent: &Agent, message: String| {
+        let _ = agent.handle().events.send(AgentEvent::Notice { message });
     };
+    let mut verification = None;
     loop {
+        while out.reason == TurnEndReason::Stop {
+            match bg.next(agent).await {
+                Ok(Some(input)) => out = agent.run_until_idle(input).await,
+                Ok(None) => break,
+                Err(_) => { out.reason = TurnEndReason::Aborted; break; }
+            }
+        }
         let g = {
-            let mut g = goal.lock().unwrap();
-            let Some(g) = g.as_mut() else { return false };
+            let mut slot = goal.lock().unwrap();
+            let Some(g) = slot.as_mut() else { return End::turn(out.reason) };
             g.paused = false;
             if count_turn {
                 g.turns += 1;
@@ -281,27 +291,26 @@ async fn pursue_inner(
         };
         count_turn = true;
         let (glyph, label) = (g.glyph(), g.label());
-        match out.reason {
-            TurnEndReason::Aborted => {
+        if out.reason != TurnEndReason::Stop {
+            let mut end = End::turn(out.reason).check_budget(&agent.env.budget.snapshot());
+            end.verification = verification;
+            if end.status == Status::Aborted {
                 if let Some(cur) = goal.lock().unwrap().as_mut() {
                     cur.paused = true;
+                    cur.announce(&agent.handle(), "pause", None, Some("the turn was interrupted".into()));
                 }
-                g.announce(&agent.handle(), "pause", None, Some("the turn was interrupted".into()));
                 say(agent, format!("{glyph} {label} paused: the turn was interrupted. It resumes after your next message; {} drops it.", g.command()));
-                return false;
-            }
-            TurnEndReason::Error => {
+            } else {
                 *goal.lock().unwrap() = None;
-                g.announce(&agent.handle(), "stop", None, Some("the turn failed on an error".into()));
-                say(agent, format!("{glyph} {label} stopped: the turn failed on an error. Fix it, then start it again."));
-                return false;
+                g.announce(&agent.handle(), "stop", None, Some(end.reason.clone()));
+                say(agent, format!("{glyph} {label} stopped: {}.", end.reason));
             }
-            _ => {}
+            return end;
         }
         set_checking(goal, true);
         g.announce(&agent.handle(), "check", None, None);
         let step = match g.mode {
-            Mode::Goal => check_goal(agent, &g).await,
+            Mode::Goal => check_goal(agent, &g, &mut verification).await,
             Mode::Auto => {
                 let (step, used) = supervise(agent, &g).await;
                 if let Some(cur) = goal.lock().unwrap().as_mut() {
@@ -311,43 +320,45 @@ async fn pursue_inner(
             }
         };
         set_checking(goal, false);
-        if g.cancel.is_cancelled() {
-            // Esc during the check: pause, with a fresh token for later.
+        if agent.env.budget.exceeded() {
+            *goal.lock().unwrap() = None;
+            let mut end = End::turn(TurnEndReason::Aborted).check_budget(&agent.env.budget.snapshot());
+            end.verification = verification;
+            g.announce(&agent.handle(), "stop", None, Some(end.reason.clone()));
+            return end;
+        }
+        if g.cancel.is_cancelled() || goal.lock().unwrap().is_none() {
             if let Some(cur) = goal.lock().unwrap().as_mut() {
                 cur.cancel = CancellationToken::new();
                 cur.paused = true;
-                g.announce(&agent.handle(), "pause", None, Some("the check was interrupted".into()));
+                cur.announce(&agent.handle(), "pause", None, Some("the check was interrupted".into()));
                 say(agent, format!("{glyph} {label} paused: the check was interrupted. It resumes after your next message; {} drops it.", g.command()));
             }
-            return false;
-        }
-        if goal.lock().unwrap().is_none() {
-            return false;
+            return End { status: Status::Aborted, reason: "check interrupted".into(), verification };
         }
         let c = goal.lock().unwrap().as_ref().map(|c| c.checks).unwrap_or_default();
         let total = c.input + c.cache_read + c.cache_write;
         let cached = (c.cache_read * 100).checked_div(total).map(|pct| format!(" · supervisor {pct}% cached")).unwrap_or_default();
         let stats = format!("{} turns · {} · ↓ {} tokens{cached}", g.turns, crate::tui::duration(g.started.elapsed().as_secs()), crate::tui::short_count(g.tokens));
         let (prompt, reason) = match step {
-            Step::End(reached, why) => {
+            Step::End(status, why) => {
                 *goal.lock().unwrap() = None;
                 g.announce(&agent.handle(), "stop", None, Some(why.clone()));
                 say(agent, format!("{glyph} {label} {why} ({stats})"));
-                return reached;
+                return End { status, reason: why, verification };
             }
             Step::Next(prompt, reason) => (prompt, reason),
         };
         if g.turns >= g.max_turns() {
             *goal.lock().unwrap() = None;
-            g.announce(&agent.handle(), "stop", None, Some(format!("stopped after {} turns", g.max_turns())));
-            say(agent, format!("{glyph} {label} stopped after {} turns ({stats}). Last: {reason}", g.max_turns()));
-            return false;
+            let reason = format!("stopped after {} turns. Last: {reason}", g.max_turns());
+            g.announce(&agent.handle(), "stop", None, Some(reason.clone()));
+            say(agent, format!("{glyph} {label} {reason} ({stats})"));
+            let status = if verification.as_ref().is_some_and(|v| v.timed_out) { Status::Timeout } else { Status::MaxTurns };
+            return End { status, reason, verification };
         }
         g.announce(&agent.handle(), "step", Some(prompt.clone()), Some(reason.clone()));
-        if let Some(cur) = goal.lock().unwrap().as_mut() {
-            cur.last_reason = Some(reason);
-        }
-        // A message the user sent meanwhile goes first.
+        if let Some(cur) = goal.lock().unwrap().as_mut() { cur.last_reason = Some(reason); }
         let input = next_user().unwrap_or_else(|| PendingInput::new(prompt));
         g.record_run(&agent.handle(), &input);
         out = agent.run_until_idle(input).await;
@@ -359,7 +370,7 @@ You are given its goal, how many automatic instructions have already been sent,
 and the end of its session transcript.
 
 Decide whether the agent should be pushed to keep going, and if so, where.
-Return only JSON: {\"continue\": true|false, \"message\": \"...\"}.
+Return only JSON: {\"continue\": true|false, \"message\": \"...\", \"needs_input\": true|false}. Set needs_input=true when only the user can unblock the task.
 
 Rules:
 - If the goal is a real goal: continue=true when there is still work toward it
@@ -420,10 +431,11 @@ async fn supervise_with(agent: &Agent, g: &Goal, used: &mut bp_types::Usage) -> 
     let sent = agent.handle().sent.lock().unwrap().clone().filter(|s| s.context.last() == agent.messages.last());
     let mut why = String::new();
     for attempt in 0..AUTO_MAX_FAILURES {
+        if agent.env.budget.exceeded() { return Step::End(Status::BudgetExceeded, "budget exhausted".into()); }
         if attempt > 0 {
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
-                _ = g.cancel.cancelled() => return Step::End(false, "stopped".into()),
+                _ = g.cancel.cancelled() => return Step::End(Status::Aborted, "stopped".into()),
             }
         }
         let mut on = |_d: bp_types::Delta| {};
@@ -432,7 +444,7 @@ async fn supervise_with(agent: &Agent, g: &Goal, used: &mut bp_types::Usage) -> 
                 let mut msgs = sent.context.to_vec();
                 msgs.push(Message::user(format!("{FORK_HEAD}\n\n{}\n\n{facts}", supervisor_prompt())));
                 let req = Request { system: &sent.system, messages: &msgs, tools: &sent.tools, thinking: sent.thinking, session_id: Some(&sent.session_id), max_tokens: Some(8000) };
-                bp_llm::stream(&sent.client, &sent.model, &req, &g.cancel, None, &mut on).await
+                sent.budget.stream(&sent.client, &sent.model, &req, &g.cancel, None, &mut on).await
             }
             None => {
                 let model = agent.small_model.clone().unwrap_or_else(|| agent.model.clone());
@@ -440,7 +452,7 @@ async fn supervise_with(agent: &Agent, g: &Goal, used: &mut bp_types::Usage) -> 
                 let system = supervisor_prompt();
                 let msgs = [Message::user(user)];
                 let req = Request { system: &system, messages: &msgs, tools: &[], thinking: Some(ThinkingLevel::Off), session_id: Some(&agent.session_id), max_tokens: Some(800) };
-                bp_llm::stream(agent.client(), &model, &req, &g.cancel, None, &mut on).await
+                agent.env.budget.stream(agent.client(), &model, &req, &g.cancel, None, &mut on).await
             }
         };
         match r {
@@ -452,15 +464,18 @@ async fn supervise_with(agent: &Agent, g: &Goal, used: &mut bp_types::Usage) -> 
                         let reason = next.chars().take(200).collect();
                         return Step::Next(format!("{AUTO_PREFIX}{next}"), reason);
                     }
-                    Ok(None) => return Step::End(true, format!("stopped: {}", parse_reason(&text))),
+                    Ok(None) => {
+                        let blocked = json_slice(&text).and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()).is_some_and(|v| v["needs_input"] == true);
+                        return Step::End(if blocked { Status::NeedsInput } else { Status::Completed }, format!("stopped: {}", parse_reason(&text)));
+                    }
                     Err(e) => why = e,
                 }
             }
-            Err(_) if g.cancel.is_cancelled() => return Step::End(false, "stopped".into()),
+            Err(_) if g.cancel.is_cancelled() => return Step::End(Status::Aborted, "stopped".into()),
             Err(e) => why = e.to_string(),
         }
     }
-    Step::End(false, format!("stopped: the supervisor gave no usable answer {AUTO_MAX_FAILURES} times ({why})"))
+    Step::End(Status::Error, format!("stopped: the supervisor gave no usable answer {AUTO_MAX_FAILURES} times ({why})"))
 }
 
 const ANSWER: &str = "The agent has just asked the user the questions below (its question tool). Auto mode is on and the user is away: answer them yourself, as the user would, choosing what best serves the goal and the work so far. Prefer an option the agent marked as recommended unless the conversation points elsewhere; when no option fits, write a short answer of your own as the label.
@@ -481,7 +496,7 @@ pub async fn answer_questions(handle: &bp_core::Handle, g: &Goal, questions: &se
     msgs.push(Message::user(format!("{FORK_HEAD}\n\n{ANSWER}\n\nGOAL:\n{goal}\n\nQUESTIONS:\n{}", serde_json::to_string_pretty(questions).unwrap_or_default())));
     let req = Request { system: &sent.system, messages: &msgs, tools: &sent.tools, thinking: sent.thinking, session_id: Some(&sent.session_id), max_tokens: Some(8000) };
     let mut on = |_d: bp_types::Delta| {};
-    let Ok(r) = bp_llm::stream(&sent.client, &sent.model, &req, &g.cancel, None, &mut on).await else { return (fallback, used) };
+    let Ok(r) = sent.budget.stream(&sent.client, &sent.model, &req, &g.cancel, None, &mut on).await else { return (fallback, used) };
     used = r.usage;
     let answers = parse_answers(&r.message.text(), qs.len()).unwrap_or(fallback);
     (answers, used)
@@ -543,13 +558,18 @@ pub async fn evaluate(agent: &Agent, condition: &str, cancel: &CancellationToken
     let msgs = [Message::user(prompt)];
     let req = Request { system: JUDGE, messages: &msgs, tools: &[], thinking: Some(ThinkingLevel::Off), session_id: Some(&agent.session_id), max_tokens: Some(600) };
     let mut on = |_d: bp_types::Delta| {};
-    match bp_llm::stream(agent.client(), &model, &req, cancel, None, &mut on).await {
+    match agent.env.budget.stream(agent.client(), &model, &req, cancel, None, &mut on).await {
         Ok(r) => parse(&r.message.text()),
         Err(e) => Verdict::NotMet(format!("the goal check failed ({e}); verify the goal yourself and continue")),
     }
 }
 
-fn extract_verify_flag(s: &str) -> Result<(Option<String>, String), String> {
+fn parse_timeout(value: &str) -> Result<u64, String> {
+    value.parse::<u64>().ok().or_else(|| bp_core::jobs::parse_interval(value).and_then(|n| u64::try_from(n).ok()))
+        .filter(|n| *n > 0).ok_or_else(|| "--verify-timeout must be positive seconds or a duration such as 10m".into())
+}
+
+fn extract_option(s: &str, flag: &str) -> Result<(Option<String>, String), String> {
     let mut in_quote: Option<char> = None;
     let mut esc = false;
     let mut prev_ws = true;
@@ -573,12 +593,12 @@ fn extract_verify_flag(s: &str) -> Result<(Option<String>, String), String> {
             prev_ws = false;
             continue;
         }
-        if prev_ws && s[i..].starts_with("--verify") {
-            let after_flag = &s[i + "--verify".len()..];
+        if prev_ws && s[i..].starts_with(flag) {
+            let after_flag = &s[i + flag.len()..];
             let parsed = if let Some(after_eq) = after_flag.strip_prefix('=') {
-                Some(take_verify_value(after_eq)?)
+                Some(take_verify_value(after_eq).map_err(|e| e.replace("--verify", flag))?)
             } else if after_flag.is_empty() || after_flag.starts_with(char::is_whitespace) {
-                Some(take_verify_value(after_flag.trim_start())?)
+                Some(take_verify_value(after_flag.trim_start()).map_err(|e| e.replace("--verify", flag))?)
             } else {
                 None
             };
@@ -645,7 +665,8 @@ enum VerifyOutcome {
     Cancelled,
 }
 
-async fn run_verify(cwd: &std::path::Path, cmd: &str, cancel: &CancellationToken) -> VerifyOutcome {
+async fn run_verify(cwd: &std::path::Path, cmd: &str, cancel: &CancellationToken, budget_stop: &CancellationToken, timeout_secs: u64) -> VerifyOutcome {
+    if cancel.is_cancelled() || budget_stop.is_cancelled() { return VerifyOutcome::Cancelled; }
     use tokio::io::AsyncReadExt;
     let shell = bp_tools::bash::pick_posix_shell();
     let mut c = tokio::process::Command::new(&shell);
@@ -668,15 +689,18 @@ async fn run_verify(cwd: &std::path::Path, cmd: &str, cancel: &CancellationToken
     let mut stdout = child.stdout.take().unwrap();
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
-    let deadline = tokio::time::sleep(std::time::Duration::from_secs(180));
+    let deadline = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs));
     tokio::pin!(deadline);
     let mut timed_out = false;
     let mut cancelled = false;
     let mut exit_code: Option<i32> = None;
+    let mut reading = true;
     loop {
         tokio::select! {
-            n = stdout.read(&mut buf) => match n {
-                Ok(0) | Err(_) => break,
+            // Closing stdout does not stop the process. Keep the wait
+            // cancellable and bounded even when the command redirects output.
+            n = stdout.read(&mut buf), if reading => match n {
+                Ok(0) | Err(_) => reading = false,
                 Ok(n) => {
                     raw.extend_from_slice(&buf[..n]);
                     if raw.len() > 256 * 1024 {
@@ -705,6 +729,7 @@ async fn run_verify(cwd: &std::path::Path, cmd: &str, cancel: &CancellationToken
                 break;
             }
             _ = &mut deadline => { timed_out = true; break; }
+            _ = budget_stop.cancelled() => { cancelled = true; break; }
             _ = cancel.cancelled() => { cancelled = true; break; }
         }
     }
@@ -733,14 +758,24 @@ async fn run_verify(cwd: &std::path::Path, cmd: &str, cancel: &CancellationToken
     }
 }
 
-async fn check_goal(agent: &Agent, g: &Goal) -> Step {
+async fn check_goal(agent: &Agent, g: &Goal, verification: &mut Option<Verification>) -> Step {
     if let Some(cmd) = &g.verify {
-        match run_verify(&agent.cwd, cmd, &g.cancel).await {
-            VerifyOutcome::Cancelled => return Step::End(false, "interrupted".into()),
+        let start = Instant::now();
+        let timeout = g.verify_timeout_secs;
+        let result = run_verify(&agent.cwd, cmd, &g.cancel, &agent.env.budget.stop_token(), timeout).await;
+        let evidence = Verification {
+            command: cmd.clone(), timeout_secs: timeout, duration_ms: start.elapsed().as_millis() as u64,
+            exit_code: match &result { VerifyOutcome::Passed => Some(0), VerifyOutcome::Failed { code, .. } => Some(*code), _ => None },
+            timed_out: matches!(result, VerifyOutcome::TimedOut { .. }),
+        };
+        agent.handle().append_custom("verification", serde_json::json!(evidence));
+        *verification = Some(evidence);
+        match result {
+            VerifyOutcome::Cancelled => return Step::End(Status::Aborted, "interrupted".into()),
             VerifyOutcome::TimedOut { output } => {
-                let reason = format!("verify command `{cmd}` timed out after 180s");
+                let reason = format!("verify command `{cmd}` timed out after {timeout}s");
                 let prompt = format!(
-                    "Verification command `{cmd}` timed out after 180s.\n\nOutput tail:\n```\n{output}\n```\n\nFix the cause so `{cmd}` finishes and exits 0."
+                    "Verification command `{cmd}` timed out after {timeout}s.\n\nOutput tail:\n```\n{output}\n```\n\nFix the cause so `{cmd}` finishes and exits 0."
                 );
                 return Step::Next(prompt, reason);
             }
@@ -758,14 +793,14 @@ async fn check_goal(agent: &Agent, g: &Goal) -> Step {
             }
             VerifyOutcome::Passed => {
                 if g.condition.is_empty() {
-                    return Step::End(true, format!("verified: `{cmd}` exited 0"));
+                    return Step::End(Status::Verified, format!("verified: `{cmd}` exited 0"));
                 }
             }
         }
     }
     match evaluate(agent, &g.condition, &g.cancel).await {
-        Verdict::Met(r) => Step::End(true, format!("achieved: {r}")),
-        Verdict::Impossible(r) => Step::End(false, format!("abandoned as impossible: {r}")),
+        Verdict::Met(r) => Step::End(if g.verify.is_some() { Status::Verified } else { Status::Completed }, format!("achieved: {r}")),
+        Verdict::Impossible(r) => Step::End(Status::GoalUnmet, format!("abandoned as impossible: {r}")),
         Verdict::NotMet(r) => Step::Next(
             format!("Keep working toward the goal: {}\n\nNot met yet: {r}", g.condition),
             r,
@@ -979,15 +1014,33 @@ mod tests {
 
         assert!(Goal::parse("--verify \"unterminated").is_err());
         assert!(Goal::parse("--verify").is_err());
+        let bounded = Goal::parse("--verify-timeout 10m --verify 'cargo test -- --max-turns' --max-turns=4 fix it").unwrap();
+        assert_eq!(bounded.verify_timeout_secs, 600);
+        assert_eq!(bounded.max_turns(), 4);
+        assert_eq!(bounded.verify.as_deref(), Some("cargo test -- --max-turns"));
+        assert_eq!(bounded.condition, "fix it");
+        assert!(Goal::parse("--verify true --verify-timeout 0").is_err());
+        assert!(Goal::parse("--verify-timeout 1m goal").is_err());
+        assert!(Goal::parse("--max-turns 0 fix").is_err());
+    }
+
+    #[tokio::test]
+    async fn verification_timeout_still_applies_after_stdout_is_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let c = CancellationToken::new();
+        let start = Instant::now();
+        let r = run_verify(d.path(), "exec >&- 2>&-; sleep 10", &c, &CancellationToken::new(), 1).await;
+        assert!(matches!(r, VerifyOutcome::TimedOut { .. }));
+        assert!(start.elapsed().as_secs() < 5);
     }
 
     #[tokio::test]
     async fn run_verify_checks_exit_status() {
         let d = tempfile::tempdir().unwrap();
         let c = CancellationToken::new();
-        assert!(matches!(run_verify(d.path(), "true", &c).await, VerifyOutcome::Passed));
+        assert!(matches!(run_verify(d.path(), "true", &c, &CancellationToken::new(), 180).await, VerifyOutcome::Passed));
         assert!(matches!(
-            run_verify(d.path(), "echo boom && exit 2", &c).await,
+            run_verify(d.path(), "echo boom && exit 2", &c, &CancellationToken::new(), 180).await,
             VerifyOutcome::Failed { code: 2, output } if output.contains("boom")
         ));
     }
@@ -997,7 +1050,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let c = CancellationToken::new();
         let start = Instant::now();
-        let r = run_verify(d.path(), "(sleep 30 &) && echo fast", &c).await;
+        let r = run_verify(d.path(), "(sleep 30 &) && echo fast", &c, &CancellationToken::new(), 180).await;
         assert!(matches!(r, VerifyOutcome::Passed));
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }

@@ -28,8 +28,18 @@ fn strings(args: &Value, key: &str) -> Vec<String> {
 const ASK: &str = "Search the web to answer the query below. Answer concisely with the facts found (dates, versions, numbers, names exactly as the sources give them), and say when sources disagree or nothing reliable was found. Do not answer from memory alone.";
 
 impl WebSearchTool {
+    fn account(&self, ctx: &ToolCtx, u: &Value) {
+        let usage = if self.model.provider.api == Api::Responses {
+            bp_llm::responses::parse_usage(u)
+        } else {
+            let n = |k: &str| u[k].as_u64().unwrap_or_default();
+            bp_types::Usage { input: n("input_tokens"), output: n("output_tokens"), cache_read: n("cache_read_input_tokens"), cache_write: n("cache_creation_input_tokens"), reasoning: 0 }
+        };
+        ctx.env.budget.charge(self.model.info.price.as_ref(), usage);
+    }
+
     /// (answer, sources as (title, url)).
-    async fn anthropic(&self, query: &str, allowed: &[String], blocked: &[String]) -> Result<(String, Vec<(String, String)>), String> {
+    async fn anthropic(&self, ctx: &ToolCtx, query: &str, allowed: &[String], blocked: &[String]) -> Result<(String, Vec<(String, String)>), String> {
         let mut tool = json!({"type": "web_search_20250305", "name": "web_search", "max_uses": MAX_USES});
         if !allowed.is_empty() {
             tool["allowed_domains"] = json!(allowed);
@@ -51,6 +61,7 @@ impl WebSearchTool {
             rb = rb.header(k.as_str(), v.as_str());
         }
         let v: Value = send(rb).await?;
+        self.account(ctx, &v["usage"]);
         let mut text = String::new();
         let mut sources = Vec::new();
         // What the answer cites, else everything the search turned up.
@@ -81,7 +92,7 @@ impl WebSearchTool {
         Ok((text, if cited.is_empty() { sources } else { cited }))
     }
 
-    async fn openai(&self, query: &str, allowed: &[String], blocked: &[String]) -> Result<(String, Vec<(String, String)>), String> {
+    async fn openai(&self, ctx: &ToolCtx, query: &str, allowed: &[String], blocked: &[String]) -> Result<(String, Vec<(String, String)>), String> {
         let mut tool = json!({"type": "web_search"});
         if !allowed.is_empty() {
             tool["filters"] = json!({"allowed_domains": allowed});
@@ -103,6 +114,7 @@ impl WebSearchTool {
             rb = rb.header(k.as_str(), v.as_str());
         }
         let v: Value = send(rb).await?;
+        self.account(ctx, &v["usage"]);
         let mut text = String::new();
         let mut sources = Vec::new();
         for o in v["output"].as_array().into_iter().flatten() {
@@ -171,12 +183,15 @@ impl Tool for WebSearchTool {
         let (allowed, blocked) = (strings(&args, "allowed_domains"), strings(&args, "blocked_domains"));
         let search = async {
             match self.model.provider.api {
-                Api::Anthropic => self.anthropic(&query, &allowed, &blocked).await,
-                Api::Responses => self.openai(&query, &allowed, &blocked).await,
+                Api::Anthropic => self.anthropic(ctx, &query, &allowed, &blocked).await,
+                Api::Responses => self.openai(ctx, &query, &allowed, &blocked).await,
                 Api::Chat => Err("this search model's provider has no web search".into()),
             }
         };
+        let stop = ctx.env.budget.stop_token();
         let r = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return ToolOutput::err("budget exhausted"),
             r = search => r,
             _ = ctx.cancel.cancelled() => return ToolOutput::err("cancelled"),
         };
@@ -260,12 +275,12 @@ impl WebFetchTool {
     }
 
     /// The reader model's answer to `prompt` from `page`.
-    async fn read(&self, model: &Model, url: &str, page: &str, prompt: &str, cancel: &tokio_util::sync::CancellationToken) -> Result<String, String> {
+    async fn read(&self, model: &Model, url: &str, page: &str, prompt: &str, ctx: &ToolCtx) -> Result<String, String> {
         let content: String = page.chars().take(PAGE_MAX_CHARS).collect();
         let msgs = [bp_types::Message::user(format!("Web page content from {url}:\n---\n{content}\n---\n\n{prompt}\n\nAnswer from the page only, concisely. Quote exact values (versions, commands, code) as the page gives them. If the page does not say, say so."))];
         let req = bp_llm::Request { system: "You read a web page and answer a question about it.", messages: &msgs, tools: &[], thinking: Some(bp_llm::ThinkingLevel::Off), session_id: None, max_tokens: Some(4096) };
         let mut on = |_d: bp_types::Delta| {};
-        let r = bp_llm::stream(&self.client, model, &req, cancel, None, &mut on).await.map_err(|e| format!("reading the page failed: {e}"))?;
+        let r = ctx.env.budget.stream(&self.client, model, &req, &ctx.cancel, None, &mut on).await.map_err(|e| format!("reading the page failed: {e}"))?;
         Ok(r.message.text().trim().to_string())
     }
 }
@@ -309,7 +324,7 @@ impl Tool for WebFetchTool {
             Err(e) => return ToolOutput::err(e),
         };
         let (text, how) = match (prompt, &self.reader) {
-            (Some(p), Some(m)) => match self.read(m, &url, &page, p, &ctx.cancel).await {
+            (Some(p), Some(m)) => match self.read(m, &url, &page, p, ctx).await {
                 Ok(t) => (t, format!("read by {}", m.label())),
                 Err(e) => return ToolOutput::err(e),
             },

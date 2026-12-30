@@ -17,3 +17,4 @@ Usage notes:
 5. The agent's outputs should generally be trusted
 6. Clearly tell the agent whether you expect it to write code or just to do research (search, file reads, web fetches, etc.), since it is not aware of the user's intent. Tell it how to verify its work if possible (e.g., relevant test commands).
 7. If the agent description mentions that it should be used proactively, then you should try your best to use it without the user having to ask for it first. Use your judgement.
+8. For independent concurrent writers, set isolation to "worktree". Each starts from the current Git HEAD, without local edits. Use shared when the child needs your uncommitted files. Check task_result for the branch, directory, changed paths and possible overlaps. Inspect and integrate wanted changes in the parent, including untracked files, then verify the combined result. Nothing is merged automatically. Do not delete a retained worktree without the user's agreement.

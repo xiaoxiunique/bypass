@@ -24,6 +24,8 @@ pub struct ToolCtx {
 /// Process-wide facts tools need.
 #[derive(Debug, Clone, Default)]
 pub struct RunEnv {
+    /// Shared across all streams and auxiliary requests in one run.
+    pub budget: Arc<crate::budget::Budget>,
     /// Prepended to PATH for spawned shells (`~/.bp/shims`).
     pub shims_dir: Option<PathBuf>,
     /// Where truncated outputs are saved in full.

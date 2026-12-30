@@ -48,6 +48,7 @@ pub struct Me {
     pub session_id: String,
     pub cwd: PathBuf,
     pub summary: crate::summary::Shared,
+    pub jobs: Option<mpsc::UnboundedSender<crate::tui::Job>>,
 }
 
 /// Serve `handle` on the session's socket. `start` receives prompts that
@@ -122,6 +123,8 @@ pub fn serve(me: Me, handle: Handle, start: mpsc::UnboundedSender<PendingInput>)
                                 }
                             }
                         })
+                    } else if kind == "scheduled_run" {
+                        scheduled(&me, &cmd).await
                     } else if let Some(r) = peer_cmd(&me, &h, &kind, &cmd).await {
                         r
                     } else {
@@ -137,6 +140,18 @@ pub fn serve(me: Me, handle: Handle, start: mpsc::UnboundedSender<PendingInput>)
         }
     });
     Some(Listening { path, stop })
+}
+
+async fn scheduled(me: &Me, cmd: &Value) -> Result<Value, String> {
+    let jobs = me.jobs.as_ref().ok_or("scheduled execution unavailable")?;
+    let job: bp_core::jobs::Job = serde_json::from_value(cmd["job"].clone()).map_err(|e| e.to_string())?;
+    if job.worktree || job.target != format!("session:{}", me.session_id) {
+        return Err("job targets a different checkout or session".into());
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let work = crate::sched::LiveJob::new(job, Some(tx));
+    jobs.send(crate::tui::Job::Scheduled(Box::new(work))).map_err(|_| "session closed")?;
+    rx.await.map_err(|_| "session closed before the job settled".into())
 }
 
 /// What other sessions ask of this one: `info` (for the `/ask` list),
@@ -250,6 +265,7 @@ pub async fn send_path(path: &std::path::Path, cmd: &Value, wait: std::time::Dur
 }
 
 /// Send one command to a live session's socket; `None` if nobody listens.
+#[cfg(test)]
 pub async fn send(session_id: &str, cmd: &Value) -> Option<Value> {
     let path = path_for(session_id);
     let sock = tokio::net::UnixStream::connect(&path).await.ok()?;
@@ -301,7 +317,7 @@ mod tests {
             title_prompt: None,
         });
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let me = Me { session_id: "sock-test".into(), cwd: std::env::temp_dir(), summary: Default::default() };
+        let me = Me { session_id: "sock-test".into(), cwd: std::env::temp_dir(), summary: Default::default(), jobs: None };
         let _l = serve(me, agent.handle(), tx).unwrap();
         let r = send("sock-test", &serde_json::json!({"id": 1, "type": "prompt", "message": "hello"})).await.unwrap();
         assert_eq!(r["success"], true, "{r}");
@@ -315,7 +331,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let _g = bp_core::session::tests_env::home(home.path());
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let me = Me { session_id: "drop-test".into(), cwd: std::env::temp_dir(), summary: Default::default() };
+        let me = Me { session_id: "drop-test".into(), cwd: std::env::temp_dir(), summary: Default::default(), jobs: None };
         let listening = serve(me, Handle::detached(), tx).unwrap();
         drop(listening);
         let closed = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv()).await.expect("socket task did not stop");

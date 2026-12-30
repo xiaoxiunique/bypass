@@ -227,7 +227,7 @@ async fn write_context(path: &Path, name: &str, model: &bp_llm::Model, client: &
     }
     eprintln!("summarizing {} with {} …", short_id(&header.id), model.label());
     let cancel = tokio_util::sync::CancellationToken::new();
-    let (summary, _) = compact::summarize_text(client, model, prev.as_deref(), &msgs[from..], &header.id, &cancel).await.map_err(|e| anyhow::anyhow!("summarizing the session: {e}"))?;
+    let (summary, _) = compact::summarize_text(&bp_core::budget::Budget::default(), client, model, prev.as_deref(), &msgs[from..], &header.id, &cancel).await.map_err(|e| anyhow::anyhow!("summarizing the session: {e}"))?;
     if summary.is_empty() {
         anyhow::bail!("the summary came back empty");
     }

@@ -86,7 +86,7 @@ pub async fn ask(handle: &Handle, cancel: &CancellationToken) -> Option<String> 
         max_tokens: Some(2000),
     };
     let mut on = |_d: bp_types::Delta| {};
-    let r = bp_llm::stream(&sent.client, &sent.model, &req, cancel, None, &mut on)
+    let r = sent.budget.stream(&sent.client, &sent.model, &req, cancel, None, &mut on)
         .await
         .ok()?;
     clean(&r.message.text())

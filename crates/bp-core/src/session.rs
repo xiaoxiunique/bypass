@@ -184,7 +184,8 @@ impl SessionFile {
     }
 
     pub fn append(&mut self, body: EntryBody) -> Result<Entry> {
-        let durable = matches!(body, EntryBody::TurnEnd { .. } | EntryBody::Compaction { .. });
+        let durable = matches!(body, EntryBody::TurnEnd { .. } | EntryBody::Compaction { .. })
+            || matches!(&body, EntryBody::Custom { kind, .. } if matches!(kind.as_str(), "run_result" | "verification" | "task_worktree" | "restore_files"));
         let e = Entry { id: self.new_id(), parent_id: self.leaf.clone(), timestamp: now(), body };
         // One write for the line and its newline: a failure cannot leave a
         // line that the next entry would run into.
@@ -400,6 +401,12 @@ pub fn undo_points(path: &[&Entry]) -> Vec<UndoPoint> {
             EntryBody::Snapshot { before_tree, after_tree, files } => {
                 if let Some(f) = &first {
                     out.push(UndoPoint { before: before_tree.clone(), after: after_tree.clone(), files: files.clone(), leaf_before: leaf_before.clone(), first_entry: f.clone() });
+                }
+            }
+            EntryBody::Custom { kind, data } if kind == "restore_files" => {
+                if let (Some(last), Some(files)) = (out.last_mut(), data["files"].as_array()) {
+                    last.files.retain(|p| !files.iter().any(|f| f.as_str() == Some(p)));
+                    if last.files.is_empty() { out.pop(); }
                 }
             }
             EntryBody::TurnEnd { .. } => {

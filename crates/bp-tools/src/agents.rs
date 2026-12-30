@@ -91,6 +91,7 @@ pub struct ChildOutcome {
 /// What a running child reports, for the live panel and steering.
 pub enum Progress {
     Started { session: String, handle: bp_core::Handle },
+    Worktree(crate::fleet::Worktree),
     /// What it is doing now, in a few words.
     Activity(String),
     Tokens(u64),
@@ -101,17 +102,26 @@ pub enum Progress {
 pub trait Subagents: Send + Sync {
     /// Run `prompt` in a child session of `parent_session` (or continue
     /// session `resume`), reporting progress as it goes.
+    #[allow(clippy::too_many_arguments)]
     async fn run(
         &self,
         kind: &str,
         prompt: &str,
         resume: Option<&str>,
         parent_session: &str,
+        isolation: Option<Isolation>,
         cancel: tokio_util::sync::CancellationToken,
         progress: Arc<dyn Fn(Progress) + Send + Sync>,
     ) -> Result<ChildOutcome, String>;
     /// `(name, description)` of the agent types on offer.
     fn kinds(&self) -> Vec<(String, String)>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Isolation {
+    Shared,
+    Worktree,
 }
 
 pub struct TaskTool {
@@ -135,6 +145,7 @@ impl Tool for TaskTool {
                 "description": {"type": "string", "description": "A short (3-5 words) description of the task"},
                 "prompt": {"type": "string", "description": "The task for the agent to perform"},
                 "subagent_type": {"type": "string", "description": "The type of specialized agent to use for this task"},
+                "isolation": {"type": "string", "enum": ["shared", "worktree"], "description": "Use worktree for independent parallel edits from Git HEAD. No uncommitted parent files, no automatic merge. Default shared unless the session or agent requires worktree. Omit when resuming."},
                 "task_id": {"type": "string", "description": "Only to continue an earlier agent: its id (a3) or session. A finished one resumes its session with this prompt; a running one receives the prompt as a message mid-run."},
                 "run_in_background": {"type": "boolean", "description": "Default true: returns at once and you are notified when it finishes. false waits for the answer, for a result you need before anything else."}
             },
@@ -152,9 +163,19 @@ impl Tool for TaskTool {
         };
         let description = arg_opt_str(&args, "description").unwrap_or("task").to_string();
         let task_id = arg_opt_str(&args, "task_id").filter(|t| !t.is_empty());
+        let isolation = match args.get("isolation") {
+            Some(v) => match serde_json::from_value(v.clone()) {
+                Ok(i) => Some(i),
+                Err(_) => return ToolOutput::err("isolation must be shared or worktree"),
+            },
+            None => None,
+        };
         // A running agent takes the prompt as a message.
         if let Some(id) = task_id {
             if self.fleet.views().iter().any(|r| (r.id == id || r.session.as_deref() == Some(id)) && !r.status.finished()) {
+                if isolation.is_some() {
+                    return ToolOutput::err("omit isolation when messaging a running agent");
+                }
                 return match self.fleet.steer(id, &prompt) {
                     Ok(()) => ToolOutput::ok(format!("Message delivered to running agent {id}. Its result will be reported when it finishes.")),
                     Err(e) => ToolOutput::err(e),
@@ -166,7 +187,7 @@ impl Tool for TaskTool {
         }
         let resume = task_id.map(|t| self.fleet.session_of(t).unwrap_or_else(|| t.to_string()));
         let background = arg_bool(&args, "run_in_background").unwrap_or(true);
-        match self.fleet.launch(self.agents.clone(), &kind, &description, &prompt, resume, &ctx.session_id, background, ctx.cancel.clone(), ctx.steered.clone()).await {
+        match self.fleet.launch(self.agents.clone(), &kind, &description, &prompt, resume, &ctx.session_id, isolation, background, ctx.cancel.clone(), ctx.steered.clone()).await {
             crate::fleet::Launched::Background(id) => {
                 let mut o = ToolOutput::ok(format!(
                     "Agent {id} ({kind}) started in the background. You will be notified when it finishes; do NOT poll or wait for it. Continue with work that does not depend on it, or end your turn if there is none. Its result arrives as a <task-notification>; task_result(\"{id}\") gives the full answer."
@@ -183,11 +204,19 @@ impl Tool for TaskTool {
             }
             crate::fleet::Launched::Finished(id, Ok(out)) => {
                 let state = if out.incomplete { "incomplete (stopped at its step limit)" } else { "completed" };
-                let mut o = ToolOutput::ok(format!("<task id=\"{id}\" session=\"{}\" state=\"{state}\">\n<task_result>\n{}\n</task_result>\n</task>", out.session, out.text));
-                o.metadata = json!({"agent": id, "task_id": out.session, "tokens": out.tokens, "subagent": kind});
+                let wt = self.fleet.worktree(&id);
+                let note = wt.as_ref().map(|w| w.report()).unwrap_or_default();
+                let mut o = ToolOutput::ok(format!("<task id=\"{id}\" session=\"{}\" state=\"{state}\">{note}\n<task_result>\n{}\n</task_result>\n</task>", out.session, out.text));
+                o.metadata = json!({"agent": id, "task_id": out.session, "tokens": out.tokens, "subagent": kind, "worktree": wt});
                 o
             }
-            crate::fleet::Launched::Finished(id, Err(e)) => ToolOutput::err(format!("Agent {id} failed: {e}")),
+            crate::fleet::Launched::Finished(id, Err(e)) => {
+                let wt = self.fleet.worktree(&id);
+                let note = wt.as_ref().map(|w| w.report()).unwrap_or_default();
+                let mut o = ToolOutput::err(format!("Agent {id} failed: {e}{note}"));
+                o.metadata = json!({"agent": id, "worktree": wt});
+                o
+            }
         }
     }
 }
@@ -225,7 +254,11 @@ impl Tool for TaskResultTool {
         };
         let wait = arg_bool(&args, "wait").unwrap_or(false);
         match self.fleet.result(&id, wait, std::time::Duration::from_secs(300), &ctx.cancel, &ctx.steered).await {
-            Ok(t) => ToolOutput::ok(t),
+            Ok(t) => {
+                let mut o = ToolOutput::ok(t);
+                o.metadata = json!({"agent":id,"worktree":self.fleet.worktree(&id)});
+                o
+            }
             Err(e) => ToolOutput::err(e),
         }
     }
@@ -235,11 +268,20 @@ impl Tool for TaskResultTool {
 #[derive(Default)]
 pub struct Questions {
     events: OnceLock<broadcast::Sender<AgentEvent>>,
-    pending: Mutex<HashMap<String, oneshot::Sender<Vec<Vec<String>>>>>,
+    pending: Mutex<HashMap<String, PendingQuestion>>,
     closed: std::sync::atomic::AtomicBool,
 }
 
+struct PendingQuestion {
+    questions: Value,
+    tx: oneshot::Sender<Vec<Vec<String>>>,
+}
+
 impl Questions {
+    pub fn snapshot(&self) -> Vec<Value> {
+        self.pending.lock().unwrap().iter().map(|(id, p)| json!({"id":id,"questions":p.questions})).collect()
+    }
+
     pub fn attach(&self, events: broadcast::Sender<AgentEvent>) {
         let _ = self.events.set(events);
     }
@@ -247,7 +289,7 @@ impl Questions {
     /// The UI's answers, one list of chosen labels per question.
     pub fn answer(&self, id: &str, answers: Vec<Vec<String>>) -> bool {
         match self.pending.lock().unwrap().remove(id) {
-            Some(tx) => tx.send(answers).is_ok(),
+            Some(q) => q.tx.send(answers).is_ok(),
             None => false,
         }
     }
@@ -315,7 +357,7 @@ impl Tool for QuestionTool {
             if self.bridge.closed.load(std::sync::atomic::Ordering::SeqCst) {
                 return ToolOutput::err("The input stream closed before the question could be asked.");
             }
-            map.insert(id.clone(), tx);
+            map.insert(id.clone(), PendingQuestion { questions: Value::Array(qs.clone()), tx });
         }
         let _ = events.send(AgentEvent::State { state: SessionState::Waiting, message: Some("waiting for your answer".into()) });
         if events.send(AgentEvent::Question { id: id.clone(), questions: Value::Array(qs.clone()) }).is_err() {

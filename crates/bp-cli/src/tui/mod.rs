@@ -15,7 +15,8 @@ mod view;
 
 use crate::setup;
 use anyhow::Result;
-use app::{App, Job};
+use app::App;
+pub(crate) use app::Job;
 use bp_core::Agent;
 use bp_types::AgentEvent;
 use crossterm::event::{
@@ -80,7 +81,7 @@ impl Idle {
 /// model has nothing cached), `None` leaves it as it was.
 fn idle_restarts(job: &Job) -> Option<bool> {
     match job {
-        Job::Prompt(_) | Job::Pursue | Job::ResumeCheck => Some(true),
+        Job::Prompt(_) | Job::Pursue | Job::ResumeCheck | Job::Scheduled(_) => Some(true),
         Job::SetModel(_) => Some(false),
         _ => None,
     }
@@ -92,6 +93,7 @@ async fn runner(
     mut jobs: mpsc::UnboundedReceiver<Job>,
     goal: crate::goal::SharedGoal,
     compaction: bp_core::config::CompactionConfig,
+    mut bg: crate::execution::Background,
 ) {
     let h = agent.handle();
     let say = |m: String| {
@@ -100,8 +102,10 @@ async fn runner(
     // Not on start: a resumed session's cache is likely gone already. The
     // wait is the current model's, chosen when it starts.
     let mut due: Option<(tokio::time::Instant, Idle)> = None;
+    let mut deferred = std::collections::VecDeque::new();
     loop {
-        let job = tokio::select! {
+        let job = if let Some(job) = deferred.pop_front() { job } else { tokio::select! {
+            Some(p) = bg.idle.recv() => Job::Prompt(p),
             j = jobs.recv() => match j {
                 Some(j) => j,
                 None => break,
@@ -115,45 +119,30 @@ async fn runner(
                 }
                 continue;
             }
-        };
+        }};
         let restarts = idle_restarts(&job);
         match job {
-            Job::Prompt(p) => {
-                let out = agent.run_until_idle(p).await;
-                // With a goal set, keep going until it is judged met. A
-                // message the user sends meanwhile becomes the next turn.
-                let pending = &mut jobs;
-                crate::goal::pursue(&mut agent, &goal, out, || match pending.try_recv() {
-                    Ok(Job::Prompt(p)) => Some(p),
-                    _ => None,
-                })
-                .await;
-            }
-            Job::Pursue => {
-                let out = bp_core::agent::TurnOutcome {
-                    reason: bp_types::TurnEndReason::Stop,
-                    usage: Default::default(),
-                    steps: 0,
+            Job::Scheduled(job) => job.execute(&mut agent, &mut bg, &goal).await,
+            Job::Prompt(_) | Job::Pursue | Job::ResumeCheck => {
+                let count = !matches!(job, Job::ResumeCheck);
+                let cid = if let Job::Prompt(p) = &job { p.client_id.clone() } else { bp_core::inbox::new_client_id() };
+                let start = crate::execution::Start::new(&agent, &bg.fleet, cid);
+                let out = if let Job::Prompt(p) = job {
+                    agent.run_until_idle(p).await
+                } else {
+                    bp_core::agent::TurnOutcome { reason: bp_types::TurnEndReason::Stop, usage: Default::default(), steps: 0 }
                 };
-                let pending = &mut jobs;
-                crate::goal::pursue(&mut agent, &goal, out, || match pending.try_recv() {
-                    Ok(Job::Prompt(p)) => Some(p),
-                    _ => None,
-                })
-                .await;
-            }
-            Job::ResumeCheck => {
-                let out = bp_core::agent::TurnOutcome {
-                    reason: bp_types::TurnEndReason::Stop,
-                    usage: Default::default(),
-                    steps: 0,
-                };
-                let pending = &mut jobs;
-                crate::goal::resume_check(&mut agent, &goal, out, || match pending.try_recv() {
-                    Ok(Job::Prompt(p)) => Some(p),
-                    _ => None,
-                })
-                .await;
+                if goal.lock().unwrap().is_some() {
+                    // An exclusive command received while the supervisor is
+                    // checking must be handled later, never consumed and lost.
+                    let mut next = || match jobs.try_recv() {
+                        Ok(Job::Prompt(p)) => Some(p),
+                        Ok(other) => { deferred.push_back(other); None }
+                        Err(_) => None,
+                    };
+                    let end = crate::goal::pursue_inner(&mut agent, &goal, out, &mut next, count, &mut bg).await;
+                    start.finish(&agent, &bg.fleet, end);
+                }
             }
             Job::Undo => match agent.undo().await {
                 Ok(files) => {
@@ -425,10 +414,7 @@ async fn run_session(opts: &setup::SetupOptions) -> Result<Exit> {
     // Prompts from the session socket start a turn through the same queue.
     let (start_tx, mut start_rx) = mpsc::unbounded_channel::<bp_core::PendingInput>();
     // Background subagents report the same way: a new turn when idle.
-    built.fleet.attach(bp_tools::fleet::Delivery {
-        handle: h.clone(),
-        idle: start_tx.clone(),
-    });
+    let bg = crate::execution::Background::attach(&agent, built.fleet.clone());
     // So do background commands that end on their own.
     bp_tools::terminals::global().attach(
         &app.session_id,
@@ -441,6 +427,7 @@ async fn run_session(opts: &setup::SetupOptions) -> Result<Exit> {
         session_id: app.session_id.clone(),
         cwd: std::path::PathBuf::from(&app.cwd),
         summary: app.summary.clone(),
+        jobs: Some(app.jobs.clone()),
     };
     let socket = crate::socket::serve(me, h.clone(), start_tx);
     {
@@ -457,7 +444,7 @@ async fn run_session(opts: &setup::SetupOptions) -> Result<Exit> {
         .as_ref()
         .map(|c| c.compaction.clone())
         .unwrap_or_default();
-    let runner_task = tokio::spawn(runner(agent, job_rx, goal, compaction));
+    let runner_task = tokio::spawn(runner(agent, job_rx, goal, compaction, bg));
 
     // Events from the agent, into the UI loop.
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
@@ -610,7 +597,7 @@ async fn run_session(opts: &setup::SetupOptions) -> Result<Exit> {
     drop(socket);
     built.fleet.detach();
     bp_tools::terminals::global().detach(&app.session_id);
-    built.fleet.stop_all();
+    built.fleet.shutdown().await;
     h.abort();
     drop(app);
     let _ = tokio::time::timeout(Duration::from_secs(3), runner_task).await;

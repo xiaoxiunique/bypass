@@ -65,12 +65,14 @@ pub struct Run {
     pub job_id: String,
     pub started_at: DateTime<Utc>,
     pub ended_at: DateTime<Utc>,
-    /// ok | error | timeout | skipped | delivered
+    /// Terminal run status. Older logs also contain ok and delivered.
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(default)]
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
 }
 
 pub fn store_path() -> PathBuf {
@@ -249,6 +251,8 @@ pub fn append_run(r: &Run) -> Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path.with_extension("log.lock"))?;
+    lock.lock()?;
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
     writeln!(f, "{}", serde_json::to_string(r)?)?;
     drop(f);
@@ -277,7 +281,9 @@ pub fn take_due_for_session(session_id: &str, now: DateTime<Utc>) -> Result<Vec<
     let target = format!("session:{session_id}");
     update(|jobs| {
         let mut due = Vec::new();
-        for job in jobs.iter_mut().filter(|j| j.enabled && j.target == target) {
+        // An isolated run must be started by the scheduler, even when the
+        // target session happens to be open.
+        for job in jobs.iter_mut().filter(|j| j.enabled && !j.worktree && j.target == target) {
             let Some(at) = job.next_run_at else {
                 job.next_run_at = job.next_after(now);
                 continue;

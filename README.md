@@ -32,7 +32,9 @@
 1. **Unattended runs you can actually trust overnight**
    - **`bp --worktree [name]`**: runs in an isolated git worktree under `~/.bp/worktrees/` — auto-removes clean runs, keeps dirty runs with exact `git merge` / cleanup commands on exit.
    - **`/goal --verify "<cmd>" [condition]`**: deterministic shell verification after every turn (`cargo test`, `pytest`, `tsc`); failures skip the LLM judge and feed the clean error tail straight into the next turn.
-   - **`--max-cost <usd>` / `/budget <usd>`**: hard USD spend guardrail that halts further model requests the moment spend reaches your cap.
+   - **Shared cost limit** with `--max-cost <usd>` or `/budget <usd>`. Parent, children, judges and side calls share one estimate. Reaching the limit stops new requests and cancels outstanding work. Concurrent usage can overshoot.
+   - **[Run results](docs/USAGE.md#execution-results)** distinguish verified, unfinished, timed-out and interrupted work. Use `--timeout` in print mode and `bp cron log --json` to inspect scheduled runs.
+   - **Independent child checkouts** with `bp --isolate-agents` for writable children or `isolation: "worktree"` on a single task. Each starts at Git HEAD. Inspect changes and potential overlaps with `/agent <id>` and `/agent <id> diff` before integrating them.
 2. **Cross-session multi-repo collaboration (`ask_session` & `/ask`)**
    - Built-in **`ask_session`** tool lets an agent in one repo query another live (or closed) `bp` session over its local Unix socket — reusing that session's cached prompt prefix read-only, with zero copy-pasting between frontend/backend/app repos.
 3. **Prompt Cache X-Ray (`/cache`) & byte-stable prefix reuse**
@@ -141,8 +143,8 @@ enabled = false   # off until loaded via /mcp or the `mcp` tool
 
 ```sh
 bp                                                      # interactive TUI in the current directory
-bp --worktree fix-auth --max-cost 2.0                   # isolated git worktree + $2 hard spend cap
-bp --worktree -p '/goal --verify "cargo test"' --max-cost 3.0   # unattended run until tests pass
+bp --worktree fix-auth --max-cost 2.0                   # isolated git worktree and a $2 estimated budget
+bp --worktree -p '/goal --verify "cargo test" --verify-timeout 10m --max-turns 6' --max-cost 3.0 --timeout 1800 --json
 bp -c                                                   # continue this directory's latest session
 bp --resume <id|keyword>                                # resume by session id or title search
 bp --model openai/gpt-5                                 # override model for this run
@@ -173,7 +175,7 @@ bp --rpc                                                # JSONL stdio runtime fo
 | `/ask <project> <question>` | Ask another live or closed `bp` session over its Unix socket |
 | `/undo` · `/redo` | Restore or reapply the last turn's file changes via shadow git snapshots |
 | `/goal [--verify "<cmd>"] <cond>` · `/auto` · `/loop` | Deterministic command verification, supervised execution, and recurring loops |
-| `/cache` · `/budget [usd\|off]` · `/status` | Prompt Cache X-Ray divergence report, hard USD spend cap, token/cost breakdown |
+| `/cache` · `/budget [usd\|off]` · `/status` | Prompt Cache X-Ray divergence report, shared estimated budget, token/cost breakdown |
 | `/compact` · `/export [file]` | In-place cached compaction and Markdown export |
 | `/plan` · `/build` · `/review` · `/oracle` | Plan mode, read-only diff review, stronger-model second opinion |
 | `/reverse [on\|off\|status\|pack]` | Reverse Mode: Startup Gate, graded evidence, circuit breaker, playbooks |
@@ -183,7 +185,7 @@ bp --rpc                                                # JSONL stdio runtime fo
 
 ## Security Model
 
-`bp` is built for high-trust, zero-interruption development: **it does not sandbox shell commands or pop up per-tool approval prompts.** Guardrails are plan mode (`Shift+Tab`), doom-loop blocking, and instant `/undo` file snapshots. For untrusted repos or unattended runs, execute inside a container, VM, or disposable worktree. See [SECURITY.md](SECURITY.md) for details.
+`bp` is built for high-trust, zero-interruption development: **it does not sandbox shell commands or pop up per-tool approval prompts.** Guardrails are plan mode (`Shift+Tab`), doom-loop blocking, and instant `/undo` file snapshots. Use a container or VM for untrusted code. Git worktrees isolate file changes, while shell processes still run with host permissions. See [SECURITY.md](SECURITY.md) for details.
 
 External tool importers (`opencode_import`, `ccswitch_import`) are **disabled by default** and only read external configs if explicitly enabled in `config.toml`. `bp init` finds an OpenCode login (Go or Zen plan), CC Switch entries or a [magpie](https://github.com/yetone/magpie) gateway on the machine, asks before turning them on, and offers a default model from them.
 

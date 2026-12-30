@@ -18,6 +18,7 @@ pub struct AgentDef {
     pub description: String,
     pub model: Option<String>,
     pub tools: AgentTools,
+    pub isolation: Option<crate::agents::Isolation>,
     /// Its prompt (empty: the model's own).
     pub prompt: String,
     pub path: PathBuf,
@@ -84,7 +85,13 @@ fn parse(path: &Path) -> Result<AgentDef, String> {
         Some("read-only") | Some("readonly") => AgentTools::ReadOnly,
         Some(list) => AgentTools::Only(list.trim_matches(['[', ']']).split(',').map(|t| t.trim().trim_matches(['"', '\'']).to_string()).filter(|t| !t.is_empty()).collect()),
     };
-    Ok(AgentDef { name, description, model, tools, prompt: body.trim().to_string(), path: path.to_path_buf() })
+    let isolation = match field(fm, "isolation").as_deref().map(str::trim) {
+        None => None,
+        Some("shared") => Some(crate::agents::Isolation::Shared),
+        Some("worktree") => Some(crate::agents::Isolation::Worktree),
+        Some(_) => return Err("isolation must be shared or worktree".into()),
+    };
+    Ok(AgentDef { name, description, model, tools, isolation, prompt: body.trim().to_string(), path: path.to_path_buf() })
 }
 
 #[cfg(test)]

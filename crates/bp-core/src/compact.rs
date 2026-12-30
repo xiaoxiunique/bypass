@@ -222,6 +222,7 @@ pub fn prompt(previous: Option<&str>, conversation: &str) -> String {
 /// request of its own: what compaction falls back to when the session's own
 /// request cannot carry it, and what `bp export --context` writes.
 pub async fn summarize_text(
+    budget: &crate::budget::Budget,
     client: &reqwest::Client,
     model: &bp_llm::Model,
     prev: Option<&str>,
@@ -232,7 +233,7 @@ pub async fn summarize_text(
     let conversation = msgs.iter().map(serialize).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n");
     let user = [Message::user(prompt(prev, &conversation))];
     let mut on = |_d: bp_types::Delta| {};
-    let r = bp_llm::stream(
+    let r = budget.stream(
         client,
         model,
         &bp_llm::Request {

@@ -7,8 +7,10 @@
 //! the rest queue. Children cannot start children, so the queue cannot
 //! deadlock.
 
-use crate::agents::{ChildOutcome, Progress, Subagents};
+use crate::agents::{ChildOutcome, Isolation, Progress, Subagents};
 use bp_core::{Handle, PendingInput};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -24,7 +26,8 @@ const BATCH_GAP: Duration = Duration::from_secs(3);
 /// Characters of each answer in a notification.
 const PREVIEW: usize = 600;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Status {
     Queued,
     Running,
@@ -41,8 +44,48 @@ impl Status {
     }
 }
 
+/// The checkout and its review surface. Overlap is deliberately conservative:
+/// two writers touching a file merit review even when git could merge it.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Worktree {
+    pub path: PathBuf,
+    pub cwd: PathBuf,
+    pub branch: String,
+    pub base_head: String,
+    #[serde(default)]
+    pub removed: bool,
+    #[serde(default)]
+    pub commits: usize,
+    #[serde(default)]
+    pub dirty_files: usize,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub overlaps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+impl Worktree {
+    pub fn report(&self) -> String {
+        if self.removed {
+            return format!("\nIsolated worktree {} was clean and removed.", self.branch);
+        }
+        let mut text = format!("\nIsolated worktree {} at {} (base {}, {} commits, {} uncommitted files). No automatic merge.",
+            self.branch, self.path.display(), self.base_head, self.commits, self.dirty_files);
+        for (label, paths) in [("Review overlaps with parent or siblings", &self.overlaps), ("Changed", &self.files)] {
+            if !paths.is_empty() {
+                text.push_str(&format!("\n{label}: {}", paths.iter().take(30).cloned().collect::<Vec<_>>().join(", ")));
+                if paths.len() > 30 { text.push_str(&format!(" (+{} more)", paths.len() - 30)); }
+            }
+        }
+        if let Some(w) = &self.warning { text.push_str(&format!("\n{w}")); }
+        text
+    }
+}
+
 /// One subagent as a UI or the model sees it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct RunView {
     pub id: String,
     pub kind: String,
@@ -55,6 +98,7 @@ pub struct RunView {
     pub background: bool,
     /// Its session, for resuming.
     pub session: Option<String>,
+    pub worktree: Option<Worktree>,
 }
 
 struct Run {
@@ -72,6 +116,7 @@ struct Run {
     text: String,
     error: Option<String>,
     session: Option<String>,
+    worktree: Option<Worktree>,
     handle: Option<Handle>,
     cancel: CancellationToken,
     delivered: bool,
@@ -93,6 +138,7 @@ impl Run {
             elapsed: end.duration_since(self.began.unwrap_or(self.queued)),
             background: self.background,
             session: self.session.clone(),
+            worktree: self.worktree.clone(),
         }
     }
 }
@@ -190,6 +236,7 @@ impl Fleet {
         prompt: &str,
         resume: Option<String>,
         parent: &str,
+        isolation: Option<Isolation>,
         background: bool,
         parent_cancel: CancellationToken,
         steered: CancellationToken,
@@ -212,6 +259,7 @@ impl Fleet {
             text: String::new(),
             error: None,
             session: resume.clone(),
+            worktree: None,
             handle: None,
             cancel: cancel.clone(),
             delivered: !background,
@@ -219,6 +267,7 @@ impl Fleet {
             dismissed: false,
         });
         self.changed.notify_waiters();
+        self.publish(&id);
         let me = self.clone();
         let stop = cancel.clone();
         let (kind, prompt, parent, rid) = (kind.to_string(), prompt.to_string(), parent.to_string(), id.clone());
@@ -239,6 +288,10 @@ impl Fleet {
             let progress_me = me.clone();
             let progress_id = rid.clone();
             let progress: Arc<dyn Fn(Progress) + Send + Sync> = Arc::new(move |p| {
+                if let Progress::Worktree(w) = p {
+                    progress_me.record_worktree(&progress_id, w);
+                    return;
+                }
                 progress_me.update(&progress_id, |r| match p {
                     Progress::Started { session, handle } => {
                         r.session = Some(session);
@@ -246,9 +299,12 @@ impl Fleet {
                     }
                     Progress::Activity(a) => r.activity = a,
                     Progress::Tokens(t) => r.tokens = t,
+                    Progress::Worktree(_) => unreachable!(),
                 })
             });
-            let out = agents.run(&kind, &prompt, resume.as_deref(), &parent, cancel.clone(), progress).await;
+            use futures::FutureExt;
+            let run = agents.run(&kind, &prompt, resume.as_deref(), &parent, isolation, cancel.clone(), progress);
+            let out = std::panic::AssertUnwindSafe(run).catch_unwind().await.unwrap_or_else(|_| Err("the agent failed internally".into()));
             drop(permit);
             me.finish(&rid, out.clone(), cancel.is_cancelled());
             out
@@ -284,6 +340,44 @@ impl Fleet {
             f(r);
         }
         self.changed.notify_waiters();
+        self.publish(id);
+    }
+
+    fn publish(&self, id: &str) {
+        let Some(d) = self.delivery.lock().unwrap().clone() else { return };
+        if let Some(view) = self.view(id) {
+            let _ = d.handle.events.send(bp_types::AgentEvent::Subagent { agent: serde_json::json!(view) });
+        }
+    }
+
+    fn record_worktree(&self, id: &str, mut wt: Worktree) {
+        let mut runs = self.runs.lock().unwrap();
+        let Some(i) = runs.iter().position(|r| r.id == id) else { return };
+        let session = runs[i].session.clone();
+        let files: std::collections::HashSet<_> = wt.files.iter().collect();
+        for other in runs.iter_mut().filter(|r| r.id != id && r.session != session) {
+            let Some(prev) = &mut other.worktree else { continue };
+            for f in prev.files.iter().filter(|p| files.contains(p)) {
+                if !wt.overlaps.contains(f) { wt.overlaps.push(f.clone()); }
+                if !prev.overlaps.contains(f) { prev.overlaps.push(f.clone()); }
+            }
+        }
+        runs[i].worktree = Some(wt);
+        drop(runs);
+        self.publish(id);
+    }
+
+    pub fn view(&self, id: &str) -> Option<RunView> {
+        Self::find(&mut self.runs.lock().unwrap(), id).map(|r| r.view())
+    }
+
+    pub fn worktree(&self, id: &str) -> Option<Worktree> {
+        Self::find(&mut self.runs.lock().unwrap(), id).and_then(|r| r.worktree.clone())
+    }
+
+    /// Reading through a remote UI must not consume the parent's notification.
+    pub fn preview(&self, id: &str) -> Result<String, String> {
+        Self::find(&mut self.runs.lock().unwrap(), id).map(|r| report(r, None)).ok_or_else(|| format!("no agent {id}"))
     }
 
     fn finish(&self, id: &str, out: Result<ChildOutcome, String>, stopped: bool) {
@@ -310,6 +404,19 @@ impl Fleet {
         self.runs.lock().unwrap().iter().map(Run::view).collect()
     }
 
+    pub fn count(&self) -> usize {
+        self.runs.lock().unwrap().len()
+    }
+
+    /// A cancelled autonomous run must not restart itself by delivering
+    /// its pending results as a brand new user message.
+    pub fn cancel_pending(&self) {
+        for run in self.runs.lock().unwrap().iter_mut() {
+            run.delivered = true;
+            if !run.status.finished() { run.cancel.cancel(); }
+        }
+    }
+
     /// Runs the live panel shows: not yet dismissed.
     pub fn live(&self) -> Vec<RunView> {
         self.runs.lock().unwrap().iter().filter(|r| !r.dismissed).map(Run::view).collect()
@@ -330,6 +437,9 @@ impl Fleet {
 
     /// Background work the parent has not heard about yet.
     pub fn pending(&self) -> bool {
+        // The dispatcher marks delivered before sending to the idle channel.
+        // Wait until the send finishes before a parent decides to exit.
+        let _delivery = self.delivery.lock().unwrap();
         self.runs.lock().unwrap().iter().any(|r| r.background && (!r.status.finished() || (!r.delivered && !r.pulled)))
     }
 
@@ -378,6 +488,18 @@ impl Fleet {
                 r.cancel.cancel();
             }
         }
+    }
+
+    /// Let cancelled children reap their tools and inspect their worktrees.
+    pub async fn shutdown(&self) {
+        self.stop_all();
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let wake = self.changed.notified();
+                if !self.any_running() { break; }
+                wake.await;
+            }
+        }).await;
     }
 
     /// The full result of `id`, waiting for it when `wait` (until `cancel`,
@@ -471,6 +593,7 @@ fn report(r: &Run, preview: Option<usize>) -> String {
     };
     let session = v.session.as_deref().map(|s| format!(" · session {s}")).unwrap_or_default();
     let mut out = format!("[agent {} · {} · \"{}\" · {note} · {} · {}k tokens{session}]", v.id, v.kind, v.description, secs(v.elapsed), v.tokens.div_ceil(1000));
+    if let Some(wt) = &v.worktree { out.push_str(&wt.report()); }
     let text = r.text.trim();
     if !text.is_empty() {
         let n = text.chars().count();
@@ -495,7 +618,7 @@ mod tests {
 
     #[async_trait]
     impl Subagents for Slow {
-        async fn run(&self, _k: &str, prompt: &str, _t: Option<&str>, _p: &str, cancel: CancellationToken, progress: Arc<dyn Fn(Progress) + Send + Sync>) -> Result<ChildOutcome, String> {
+        async fn run(&self, _k: &str, prompt: &str, _t: Option<&str>, _p: &str, _isolation: Option<Isolation>, cancel: CancellationToken, progress: Arc<dyn Fn(Progress) + Send + Sync>) -> Result<ChildOutcome, String> {
             progress(Progress::Activity(format!("thinking about {prompt}")));
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(self.0)) => {}
@@ -521,7 +644,7 @@ mod tests {
         let (f, mut rx) = attached();
         let agents: Arc<dyn Subagents> = Arc::new(Slow(100));
         for p in ["one", "two"] {
-            let l = f.launch(agents.clone(), "explore", p, p, None, "parent", true, CancellationToken::new(), CancellationToken::new()).await;
+            let l = f.launch(agents.clone(), "explore", p, p, None, "parent", None, true, CancellationToken::new(), CancellationToken::new()).await;
             assert!(matches!(l, Launched::Background(_)));
         }
         assert!(f.pending());
@@ -535,11 +658,11 @@ mod tests {
     async fn a_pulled_result_is_not_announced_and_foreground_waits() {
         let (f, mut rx) = attached();
         let agents: Arc<dyn Subagents> = Arc::new(Slow(50));
-        let Launched::Background(id) = f.launch(agents.clone(), "explore", "x", "x", None, "parent", true, CancellationToken::new(), CancellationToken::new()).await else { panic!() };
+        let Launched::Background(id) = f.launch(agents.clone(), "explore", "x", "x", None, "parent", None, true, CancellationToken::new(), CancellationToken::new()).await else { panic!() };
         let full = f.result(&id, true, Duration::from_secs(5), &CancellationToken::new(), &CancellationToken::new()).await.unwrap();
         assert!(full.contains("answer to x"));
         assert!(tokio::time::timeout(Duration::from_millis(1500), rx.recv()).await.is_err());
-        let Launched::Finished(_, out) = f.launch(agents, "explore", "y", "y", None, "parent", false, CancellationToken::new(), CancellationToken::new()).await else { panic!() };
+        let Launched::Finished(_, out) = f.launch(agents, "explore", "y", "y", None, "parent", None, false, CancellationToken::new(), CancellationToken::new()).await else { panic!() };
         assert_eq!(out.unwrap().text, "answer to y");
     }
 
@@ -553,7 +676,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             s.cancel();
         });
-        let l = tokio::time::timeout(Duration::from_millis(200), f.launch(agents, "explore", "fg", "fg", None, "parent", false, CancellationToken::new(), steered)).await.expect("still waiting after the message");
+        let l = tokio::time::timeout(Duration::from_millis(200), f.launch(agents, "explore", "fg", "fg", None, "parent", None, false, CancellationToken::new(), steered)).await.expect("still waiting after the message");
         assert!(matches!(l, Launched::Detached(_)));
         let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
         assert!(msg.text.contains("answer to fg"), "{}", msg.text);
@@ -563,7 +686,7 @@ mod tests {
     async fn a_message_ends_a_wait_for_a_result() {
         let (f, mut rx) = attached();
         let agents: Arc<dyn Subagents> = Arc::new(Slow(300));
-        let Launched::Background(id) = f.launch(agents, "explore", "x", "x", None, "parent", true, CancellationToken::new(), CancellationToken::new()).await else { panic!() };
+        let Launched::Background(id) = f.launch(agents, "explore", "x", "x", None, "parent", None, true, CancellationToken::new(), CancellationToken::new()).await else { panic!() };
         let steered = CancellationToken::new();
         steered.cancel();
         let r = tokio::time::timeout(Duration::from_millis(200), f.result(&id, true, Duration::from_secs(5), &CancellationToken::new(), &steered)).await.expect("still waiting after the message");
@@ -588,7 +711,7 @@ mod tests {
         let agents: Arc<dyn Subagents> = Arc::new(Slow(60_000));
         let mut ids = Vec::new();
         for i in 0..MAX_RUNNING + 2 {
-            if let Launched::Background(id) = f.launch(agents.clone(), "explore", "long", &i.to_string(), None, "parent", true, CancellationToken::new(), CancellationToken::new()).await {
+            if let Launched::Background(id) = f.launch(agents.clone(), "explore", "long", &i.to_string(), None, "parent", None, true, CancellationToken::new(), CancellationToken::new()).await {
                 ids.push(id);
             }
         }

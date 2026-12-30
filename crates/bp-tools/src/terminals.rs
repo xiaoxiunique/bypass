@@ -431,6 +431,23 @@ impl Terminals {
         n
     }
 
+    /// A temporary checkout must not disappear under a background command.
+    /// Stop only this child's commands, leaving sibling and parent jobs alone.
+    pub async fn shutdown_owner(&self, owner: &str) {
+        let active: Vec<_> = self.terms.lock().unwrap().iter()
+            .filter(|t| t.owner == owner && t.exit.lock().unwrap().is_none())
+            .map(|t| {
+                t.quiet.store(true, Ordering::SeqCst);
+                (t.pid.clone(), t.exit.clone())
+            }).collect();
+        if active.is_empty() { return; }
+        for (pid, _) in &active { kill_group(pid.load(Ordering::SeqCst), libc::SIGTERM); }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for (pid, exit) in active {
+            if exit.lock().unwrap().is_none() { kill_group(pid.load(Ordering::SeqCst), libc::SIGKILL); }
+        }
+    }
+
     /// At exit: everything still running gets SIGTERM then, briefly after,
     /// SIGKILL (no runtime left to wait on).
     pub fn shutdown(&self) {

@@ -1,5 +1,6 @@
 mod audit;
 mod child;
+mod execution;
 mod features;
 mod goal;
 mod init;
@@ -21,8 +22,7 @@ mod upgrade;
 mod worktree;
 
 use anyhow::Result;
-use bp_core::PendingInput;
-use bp_types::{AgentEvent, Delta, TurnEndReason};
+use bp_types::{AgentEvent, Delta};
 use clap::{Args, Parser, Subcommand};
 use std::io::Write;
 use std::path::PathBuf;
@@ -202,12 +202,15 @@ enum CronCmd {
         /// Run each execution in an isolated git worktree under ~/.bp/worktrees/.
         #[arg(long)]
         worktree: bool,
-        /// Hard USD budget cap per execution (e.g. --max-cost 0.50).
+        /// Estimated USD budget per execution, including children.
         #[arg(long, value_name = "USD")]
         max_cost: Option<f64>,
         /// Stop automatically after this many runs.
         #[arg(long)]
         max_runs: Option<u32>,
+        /// Overall timeout in seconds for one execution.
+        #[arg(long, default_value_t = 1800, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: u64,
     },
     List,
     Rm {
@@ -222,12 +225,16 @@ enum CronCmd {
     /// Run a job now, in the foreground.
     Run {
         id: String,
+        #[arg(long)]
+        json: bool,
     },
     /// Recent runs.
     Log {
         id: Option<String>,
         #[arg(short = 'n', default_value_t = 20)]
         n: usize,
+        #[arg(long)]
+        json: bool,
     },
     /// Make a model-created job permanent.
     Keep {
@@ -264,6 +271,9 @@ struct Cli {
     /// Run one prompt headless and exit (print mode).
     #[arg(short = 'p', long = "print", value_name = "PROMPT")]
     prompt: Option<String>,
+    /// With -p: overall task timeout, in seconds (includes verification and children).
+    #[arg(long, requires = "prompt", value_parser = clap::value_parser!(u64).range(1..))]
+    timeout: Option<u64>,
     /// With -p: stream every event as one JSON line.
     #[arg(long)]
     json: bool,
@@ -297,12 +307,15 @@ struct Cli {
     /// Stop after this many sampling steps per turn (0 = no limit).
     #[arg(long)]
     max_steps: Option<u32>,
-    /// Hard USD spend cap for this session (e.g. --max-cost 2.0).
+    /// Estimated USD budget for this session, including children.
     #[arg(long, value_name = "USD")]
     max_cost: Option<f64>,
     /// Run in an isolated git worktree under ~/.bp/worktrees/ (optional branch suffix).
     #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
     worktree: Option<String>,
+    /// Run writable task agents in their own Git worktrees, starting at HEAD.
+    #[arg(long)]
+    isolate_agents: bool,
     /// Enable Reverse Mode (Startup Gate, graded evidence, circuit breaker, on-demand playbooks).
     #[arg(long)]
     reverse: bool,
@@ -549,6 +562,7 @@ async fn subcommand(cmd: Cmd) -> Result<i32> {
                 worktree,
                 max_cost,
                 max_runs,
+                timeout,
             } => sched::add(
                 &schedule,
                 &cwd.unwrap_or(std::env::current_dir()?),
@@ -559,13 +573,14 @@ async fn subcommand(cmd: Cmd) -> Result<i32> {
                 worktree,
                 max_cost,
                 max_runs,
+                timeout,
             )?,
             CronCmd::List => sched::list()?,
             CronCmd::Rm { id } => sched::remove(&id)?,
             CronCmd::Pause { id } => sched::set_enabled(&id, false)?,
             CronCmd::Resume { id } => sched::set_enabled(&id, true)?,
-            CronCmd::Run { id } => sched::run_now(&id).await?,
-            CronCmd::Log { id, n } => sched::log(id.as_deref(), n)?,
+            CronCmd::Run { id, json } => return sched::run_now(&id, json).await,
+            CronCmd::Log { id, n, json } => sched::log(id.as_deref(), n, json)?,
             CronCmd::Keep { id } => sched::keep(&id)?,
         },
         Cmd::Scheduler { cmd } => match cmd {
@@ -644,7 +659,7 @@ async fn subcommand(cmd: Cmd) -> Result<i32> {
                     plan_mode: true,
                     ..Default::default()
                 };
-                return print_mode(opts, prompt, false).await;
+                return print_mode(opts, prompt, false, None).await;
             } else {
                 println!("{}", report.render_text());
             }
@@ -691,6 +706,9 @@ async fn run(cli: Cli) -> Result<i32> {
     if let Some(cmd) = cli.cmd {
         return subcommand(cmd).await;
     }
+    if cli.max_cost.is_some_and(|v| !v.is_finite() || v <= 0.) {
+        anyhow::bail!("--max-cost must be a positive number");
+    }
     let base_cwd = cli.cwd.clone().unwrap_or(std::env::current_dir()?);
     let wt_guard = match cli.worktree.as_deref() {
         Some(name) => {
@@ -703,7 +721,20 @@ async fn run(cli: Cli) -> Result<i32> {
     let effective_cwd = wt_guard
         .as_ref()
         .map(|g| g.work_cwd.clone())
-        .unwrap_or(base_cwd);
+        .unwrap_or_else(|| base_cwd.clone());
+    // setup::build follows a resumed session's cwd. Continue its history
+    // in a fresh session so --worktree never sends tools back to the parent.
+    let mut resume = cli.resume.clone();
+    if wt_guard.is_some() && !cli.no_session {
+        let source = match &resume {
+            Some(id) => Some(setup::resume_path(id)?),
+            None if cli.continue_last => bp_core::session::list_for_cwd(&base_cwd.canonicalize()?).into_iter().next(),
+            None => None,
+        };
+        if let Some(source) = source {
+            resume = Some(setup::fork_session(&source, &effective_cwd, None, cli.origin.clone())?);
+        }
+    }
     let opts = setup::SetupOptions {
         cwd: effective_cwd,
         model: cli.model.clone(),
@@ -712,12 +743,13 @@ async fn run(cli: Cli) -> Result<i32> {
         system_file: cli.system_file.clone(),
         no_session: cli.no_session,
         continue_last: cli.continue_last,
-        resume: cli.resume.clone(),
+        resume,
         max_steps: cli.max_steps,
         max_cost: cli.max_cost,
         origin: cli.origin.clone(),
         interactive: cli.prompt.is_none() && !cli.rpc,
         ask_user: cli.rpc,
+        isolate_agents: cli.isolate_agents,
         read_only: false,
         reverse_mode: cli.reverse,
         plan_mode: false,
@@ -751,7 +783,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Ok(0)
     } else {
         match &cli.prompt {
-            Some(p) => print_mode(opts, p.clone(), cli.json).await,
+            Some(p) => print_mode(opts, p.clone(), cli.json, cli.timeout).await,
             None => tui::run(opts).await,
         }
     };
@@ -762,14 +794,18 @@ async fn run(cli: Cli) -> Result<i32> {
     code
 }
 
-async fn print_mode(opts: setup::SetupOptions, prompt: String, json: bool) -> Result<i32> {
+async fn print_mode(opts: setup::SetupOptions, prompt: String, json: bool, timeout: Option<u64>) -> Result<i32> {
     // Checked here, not asked: no model, no session.
-    if prompt.trim() == "/features check" {
-        println!("{}", features::check_text(&opts.cwd));
-        return Ok(0);
-    }
-    if let Some(n) = features::up_to_date(&opts.cwd, &prompt) {
-        println!("{n}");
+    let local = if prompt.trim() == "/features check" {
+        Some(features::check_text(&opts.cwd))
+    } else { features::up_to_date(&opts.cwd, &prompt) };
+    if let Some(text) = local {
+        if json {
+            println!("{}", serde_json::json!({"type":"session_info","session_id":null,"path":null}));
+            println!("{}", serde_json::json!({"type":"run_result","status":"completed","exit_code":0,"reason":text,"cost_usd":0.0,
+                "cwd":opts.cwd,"turns":0,"requests":0,"steps":0,"subagents":0,"files_changed":0,"files":[],"verification":null}));
+            println!("{}", serde_json::json!({"type":"agent_end"}));
+        } else { println!("{text}"); }
         return Ok(0);
     }
     let mut built = setup::build(&opts)?;
@@ -785,11 +821,12 @@ async fn print_mode(opts: setup::SetupOptions, prompt: String, json: bool) -> Re
     if let Some(l) = &built.lifecycle {
         l.fire("SessionStart", None, None, None);
     }
+    let mut bg = execution::Background::attach(&built.agent, built.fleet.clone());
+    bg.timeout = timeout.map(std::time::Duration::from_secs);
     // Ctrl-C aborts the turn (attached as a parent cancel token so an early
     // Ctrl-C before `run_turn` starts cannot be lost).
     {
-        let ctrl_cancel = tokio_util::sync::CancellationToken::new();
-        handle.set_parent_cancel(ctrl_cancel.clone());
+        let ctrl_cancel = bg.cancel.clone();
         let h = handle.clone();
         tokio::spawn(async move {
             if tokio::signal::ctrl_c().await.is_ok() {
@@ -843,59 +880,10 @@ async fn print_mode(opts: setup::SetupOptions, prompt: String, json: bool) -> Re
             .or_else(|| bp_tools::skills::invocation(&built.skills, &prompt))
             .unwrap_or(prompt)
     };
-    // `/goal <condition>`: work until a separate check finds it met.
-    // `/auto <goal>`: a supervisor writes the next step after every turn.
-    let pursuit = if let Some(c) = prompt
-        .strip_prefix("/goal ")
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-    {
-        match goal::Goal::parse(c) {
-            Ok(g) => {
-                let first_msg = g.initial_prompt();
-                Some((g, first_msg))
-            }
-            Err(e) => anyhow::bail!("invalid /goal: {e}"),
-        }
-    } else {
-        prompt
-            .strip_prefix("/auto ")
-            .map(str::trim)
-            .filter(|c| !c.is_empty())
-            .map(|c| (goal::Goal::auto(c), c.to_string()))
-    };
-    let first = pursuit
-        .as_ref()
-        .map(|(_, c)| c.clone())
-        .unwrap_or_else(|| prompt.clone());
-    if let Some((g, _)) = &pursuit {
-        g.announce(&built.agent.handle(), "start", None, None);
-    }
-    let goal = pursuit.map(|(g, _)| std::sync::Arc::new(std::sync::Mutex::new(Some(g))));
-    let (idle_tx, mut idle_rx) = tokio::sync::mpsc::unbounded_channel();
-    built.fleet.attach(bp_tools::fleet::Delivery {
-        handle: handle.clone(),
-        idle: idle_tx,
-    });
-    let mut outcome = built.agent.run_until_idle(PendingInput::new(first)).await;
-    loop {
-        if let Some(g) = &goal {
-            if !goal::pursue(&mut built.agent, g, outcome, || None).await
-                && outcome.reason == TurnEndReason::Stop
-            {
-                outcome.reason = TurnEndReason::Error;
-            }
-        }
-        // Background subagents still out: their results are the next turn.
-        if outcome.reason == TurnEndReason::Aborted || !built.fleet.pending() {
-            break;
-        }
-        match idle_rx.recv().await {
-            Some(p) => outcome = built.agent.run_until_idle(p).await,
-            None => break,
-        }
-    }
-    built.fleet.stop_all();
+    let (input, goal) = execution::prompt(&prompt).map_err(|e| anyhow::anyhow!("invalid /goal: {e}"))?;
+    let report = execution::run(&mut built.agent, input, &execution::shared_goal(goal), &mut bg).await;
+    built.fleet.detach();
+    built.fleet.shutdown().await;
     bp_tools::terminals::global().shutdown();
     if let Some(l) = &built.lsp {
         l.shutdown_all().await;
@@ -916,9 +904,9 @@ async fn print_mode(opts: setup::SetupOptions, prompt: String, json: bool) -> Re
             eprintln!("bp: {e}");
         }
     }
-    Ok(match outcome.reason {
-        TurnEndReason::Stop | TurnEndReason::MaxSteps => 0,
-        TurnEndReason::Aborted => 130,
-        _ => 1,
-    })
+    let code = report["exit_code"].as_i64().unwrap_or(1) as i32;
+    if code != 0 && !json {
+        eprintln!("bp: {}: {}", report["status"].as_str().unwrap_or("error"), report["reason"].as_str().unwrap_or(""));
+    }
+    Ok(code)
 }

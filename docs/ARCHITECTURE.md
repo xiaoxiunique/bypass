@@ -52,6 +52,14 @@ Every auxiliary feature reuses that exact prefix and only appends at the tail:
 - **RPC mode (`bp --rpc`)**: emits `{"type":"session_info","session_id":...}` first, then JSONL `AgentEvent` lines on stdout; reads JSONL commands (`prompt`, `steer`, `queue`, `abort`, `answer`, `dismiss`, `set_model`, etc.) on stdin.
 - **Lifecycle hooks (`[hooks]` or `BP_LIFECYCLE_COMMAND`)**: invokes an external command with a JSON payload on stdin for `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `Waiting`, `Stop` (including `last_assistant_message` and `tools_used`), `Error`, `SessionEnd`, and `Auto*` events.
 
-### 5. Offline-First Testing
+### 5. Autonomous runs
+
+`bp-cli/src/execution.rs` groups model turns, child completions and pursuit checks into one result. A verifier runs after outstanding child notifications have been processed. The receipt includes the last check and the delta of the shared budget. A scheduled prompt sent to a live TUI waits for its runner's reply. The scheduler uses a separate process for isolated jobs and checks its receipt against its exit status.
+
+The shared `RunEnv` carries a budget. The meter charges each returned usage record once with the price of that request's model. Copies of `Sent` carry the same ledger for side requests. A cancellation token stops peers at the limit. Per-model prices never live in a shared mutable current-model slot.
+
+An isolated child starts on a dedicated branch and checkout. Its prompt, working directory, tool paths and LSP use the new checkout. A fork preserves the parent's request prefix and appends the new working directory to its task. The child session stores checkout metadata outside the conversation. The fleet reports changed paths and possible overlaps to the parent before it declares completion.
+
+### 6. Offline-First Testing
 
 Tests never touch the network. `bp_core::testkit::Mock` runs a local scripted SSE server that queues responses and records exact HTTP request JSON bodies, enabling deterministic end-to-end verification of streaming, preemption, retries, compaction, prompt-cache stability, RPC, and subagents in seconds.

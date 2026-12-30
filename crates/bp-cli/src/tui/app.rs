@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 /// Work for the task that owns the agent.
 pub enum Job {
     Prompt(PendingInput),
+    Scheduled(Box<crate::sched::LiveJob>),
     /// Decide from the conversation as it stands (`/auto` with no goal).
     Pursue,
     /// Repeat a supervisor check interrupted by a process restart.
@@ -3297,20 +3298,8 @@ impl App {
             _ => return,
         };
         for job in due {
-            let msg = if job.created_by.starts_with("model:") {
-                format!(
-                    "[Scheduled wake-up, set by you at {}: {}]\n\n{}",
-                    job.created_at
-                        .with_timezone(&chrono::Local)
-                        .format("%Y-%m-%d %H:%M"),
-                    job.describe(),
-                    job.prompt
-                )
-            } else {
-                job.prompt.clone()
-            };
             self.notice(format!("⏰ Scheduled job {} ({})", job.id, job.describe()));
-            let _ = self.jobs.send(Job::Prompt(PendingInput::new(msg)));
+            let _ = self.jobs.send(Job::Scheduled(Box::new(crate::sched::LiveJob::new(job, None))));
         }
     }
 
@@ -3424,6 +3413,7 @@ impl App {
             note: String::new(),
         });
         let (id, side, me) = (self.next_id, self.side.clone(), self.session_id.clone());
+        let budget = self.budget.clone();
         let from = std::path::Path::new(&self.cwd)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -3438,6 +3428,7 @@ impl App {
                         .await
                         .unwrap_or_default();
                 let i = crate::side::resolve(&crate::side::reachable(&peers, &closed), &name)?;
+                if budget.as_ref().is_some_and(|b| b.exceeded()) { return Err("Budget exhausted".to_string()); }
                 let Some(peer) = peers.get(i) else {
                     // Not open: its newest session, read from disk.
                     let (a, u, usd) = crate::side::ask_closed(
@@ -3447,6 +3438,7 @@ impl App {
                         &tokio_util::sync::CancellationToken::new(),
                     )
                     .await?;
+                    if let Some(b) = &budget { b.charge_estimate(usd, u); }
                     return Ok((
                         a,
                         crate::side::cost_note(u.input + u.cache_write, u.cache_read, usd),
@@ -3460,6 +3452,9 @@ impl App {
                 match v["data"]["answer"].as_str() {
                     Some(a) => {
                         let u = &v["data"]["usage"];
+                        if let Some(b) = &budget {
+                            b.charge_estimate(u["usd"].as_f64(), serde_json::from_value(u.clone()).unwrap_or_default());
+                        }
                         Ok((
                             a.to_string(),
                             crate::side::cost_note(
@@ -3930,7 +3925,7 @@ impl App {
             .into_iter()
             .rev()
             .map(|r| PickRow {
-                title: format!("{} · {} · {}", r.id, r.kind, r.description),
+                title: format!("{} · {} · {}{}", r.id, r.kind, r.description, r.worktree.as_ref().map(|w| format!(" · {}", w.branch)).unwrap_or_default()),
                 meta: format!(
                     "{:?} · {} · {}k tokens",
                     r.status,
@@ -3960,7 +3955,20 @@ impl App {
             .map(|(a, b)| (a, b.trim()))
             .unwrap_or((arg, ""));
         let r = match rest {
-            "" => Err("usage: /agent <id> <message>, or /agent <id> stop".to_string()),
+            "" => f.preview(id),
+            "diff" => {
+                let id = id.to_string();
+                let h = self.handle.clone();
+                tokio::spawn(async move {
+                    let message = match crate::worktree::preview(&f, &id).await {
+                        Ok((s, _)) if s.is_empty() => format!("Agent {id}: no changes."),
+                        Ok((s, cut)) => format!("Agent {id} diff:\n{s}{}", if cut { "\n(preview truncated)" } else { "" }),
+                        Err(e) => format!("Agent {id}: {e}"),
+                    };
+                    h.emit(AgentEvent::Notice { message });
+                });
+                return;
+            }
             "stop" => f.stop(id).map(|_| format!("Stopping agent {id}.")),
             msg => f.steer(id, msg).map(|_| format!("Sent to agent {id}.")),
         };
@@ -4587,7 +4595,12 @@ fn arg_choices(cmd: &str) -> &'static [(&'static str, &'static str)] {
                 "a note the supervisor keeps while auto runs (e.g. commit at the end)",
             ),
         ],
-        "goal" => &[("clear", "drop the goal"), ("--verify", "deterministic shell command check")],
+        "goal" => &[
+            ("clear", "drop the goal"),
+            ("--verify", "deterministic shell command check"),
+            ("--verify-timeout", "timeout for one check, in seconds or 10m"),
+            ("--max-turns", "maximum work and check cycles"),
+        ],
         "budget" => &[("off", "remove USD spend cap")],
         "audit" => &[("ai", "run offline audit and hand redacted findings to the model in read-only Plan Mode")],
         "reverse" => &[
@@ -4633,13 +4646,13 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "goal",
-        arg: Some("[--verify \"<cmd>\"] <condition>|clear"),
+        arg: Some("[--verify \"<cmd>\"] [--verify-timeout 10m] [--max-turns N] [condition]|clear"),
         about: "work until verify command / check finds the goal met",
     },
     Command {
         name: "budget",
         arg: Some("[usd|off]"),
-        about: "view or set hard USD spend cap for this session",
+        about: "view or set the shared estimated USD budget",
     },
     Command {
         name: "cache",

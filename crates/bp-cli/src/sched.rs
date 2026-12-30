@@ -29,82 +29,192 @@ fn message_for(job: &Job) -> String {
     }
 }
 
-/// Run one job to completion; returns the run record.
-pub async fn run_job(job: &Job) -> Run {
-    let started_at = Utc::now();
-    let msg = message_for(job);
-    let finish = |status: &str, session_id: Option<String>, summary: String| Run {
-        job_id: job.id.clone(),
-        started_at,
-        ended_at: Utc::now(),
-        status: status.into(),
-        session_id,
-        summary,
-    };
-    let session = job.target.strip_prefix("session:").map(str::to_string);
-    // A session open in a terminal takes it through its socket, queued.
-    if let Some(sid) = &session {
-        let cmd = json!({"id": 1, "type": "prompt", "message": msg});
-        if let Some(resp) = crate::socket::send(sid, &cmd).await {
-            if resp.get("success") == Some(&Value::Bool(true)) {
-                return finish("delivered", Some(sid.clone()), String::new());
-            }
+/// A live scheduler request travels on the runner's command queue, not as
+/// ordinary model text. The socket reply acknowledges completion, not enqueue.
+pub struct LiveJob {
+    job: Job,
+    reply: Option<tokio::sync::oneshot::Sender<Value>>,
+    started_at: chrono::DateTime<Utc>,
+    queued: std::time::Instant,
+}
+
+impl LiveJob {
+    pub fn new(job: Job, reply: Option<tokio::sync::oneshot::Sender<Value>>) -> Self {
+        Self { job, reply, started_at: Utc::now(), queued: std::time::Instant::now() }
+    }
+
+    pub async fn execute(self, agent: &mut bp_core::Agent, bg: &mut crate::execution::Background, goal: &crate::goal::SharedGoal) {
+        let report = match self.execute_inner(agent, bg, goal).await {
+            Ok(report) => report,
+            Err(reason) => json!({"status":"error","exit_code":1,"reason":reason,"session_id":agent.session_id}),
+        };
+        let summary = agent.messages.last().filter(|m| m.role == bp_types::Role::Assistant).map(|m| m.text()).unwrap_or_default();
+        let run = from_report(&self.job.id, self.started_at, report, &summary);
+        agent.handle().emit(bp_types::AgentEvent::Notice { message: format!("Scheduled job {}: {} — {}", self.job.id, run.status, run.summary.chars().take(100).collect::<String>()) });
+        if let Some(reply) = self.reply {
+            if reply.send(json!(run)).is_ok() { return; }
         }
+        if let Err(e) = jobs::append_run(&run) { tracing::warn!("recording live job: {e}"); }
     }
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("bp"));
-    let mut cmd = tokio::process::Command::new(exe);
-    cmd.arg(format!("--print={msg}")).arg("--json").arg(format!("--cwd={}", job.cwd.display()));
-    match &session {
-        Some(sid) => {
-            cmd.arg("--resume").arg(sid);
+
+    async fn execute_inner(&self, agent: &mut bp_core::Agent, bg: &mut crate::execution::Background, goal: &crate::goal::SharedGoal) -> Result<Value, String> {
+        if self.job.worktree || self.job.target != format!("session:{}", agent.session_id) {
+            return Err("not a live job for this session".into());
         }
-        None => {
-            cmd.arg("--origin").arg(format!("cron:{}", job.id));
+        if self.job.model.as_ref().is_some_and(|m| m != &agent.model.label()) {
+            return Err("the requested model differs from the live session".into());
         }
+        if self.job.max_cost.is_some_and(|n| !n.is_finite() || n <= 0.0) { return Err("invalid job budget".into()); }
+        let timeout = Duration::from_secs(self.job.timeout_secs).saturating_sub(self.queued.elapsed());
+        if timeout.is_zero() || self.reply.as_ref().is_some_and(|r| r.is_closed()) {
+            return Ok(json!({"status":"timeout","reason":"expired in the session queue","exit_code":124,"session_id":agent.session_id}));
+        }
+        let (input, pursuit) = crate::execution::prompt(&message_for(&self.job))?;
+        {
+            let mut g = goal.lock().unwrap();
+            if g.is_some() || bg.fleet.pending() { return Err("session has an unfinished goal or background task".into()); }
+            *g = pursuit;
+        }
+        let budget = agent.env.budget.clone();
+        let before = budget.snapshot();
+        if let Some(usd) = self.job.max_cost {
+            let cap = before.spent_usd + usd;
+            budget.set_limit(Some(before.limit_usd.map_or(cap, |limit| limit.min(cap))));
+        }
+        bg.timeout = Some(timeout);
+        bg.cancel = tokio_util::sync::CancellationToken::new();
+        let report = crate::execution::run(agent, input, goal, bg).await;
+        bg.timeout = None;
+        bg.cancel = tokio_util::sync::CancellationToken::new();
+        if self.job.max_cost.is_some() { budget.set_limit(before.limit_usd); }
+        if let Some(g) = goal.lock().unwrap().take() {
+            g.announce(&agent.handle(), "stop", None, Some("scheduled execution ended".into()));
+        }
+        Ok(report)
     }
-    if let Some(m) = &job.model {
-        cmd.arg("--model").arg(m);
-    }
-    if job.worktree {
-        let slug = format!("cron-{}-{}", job.id, Utc::now().format("%Y%m%d-%H%M%S"));
-        cmd.arg(format!("--worktree={slug}"));
-    }
-    if let Some(cap) = job.max_cost {
-        cmd.arg(format!("--max-cost={cap}"));
-    }
-    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
-    let child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => return finish("error", session, format!("could not start bp: {e}")),
+}
+
+fn from_report(id: &str, started_at: chrono::DateTime<Utc>, result: Value, last: &str) -> Run {
+    let status = result["status"].as_str().unwrap_or("error").to_string();
+    let reason = result["reason"].as_str().unwrap_or("no run result");
+    let summary = if result["exit_code"] == 0 && !last.trim().is_empty() { last } else { reason };
+    Run { job_id: id.into(), started_at, ended_at: Utc::now(), status,
+        session_id: result["session_id"].as_str().map(str::to_string),
+        summary: summary.chars().take(500).collect(), result: Some(result) }
+}
+
+/// Falling back to a subprocess is safe only before sending. An ambiguous
+/// timeout or a lost reply must never launch the same job a second time.
+async fn live_run(sid: &str, job: &Job) -> Result<Option<Run>> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let socket = match tokio::net::UnixStream::connect(crate::socket::path_for(sid)).await {
+        Ok(sock) => sock,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => return Ok(None),
+        Err(e) => return Err(e.into()),
     };
-    let out = match tokio::time::timeout(Duration::from_secs(job.timeout_secs.max(30)), child.wait_with_output()).await {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => return finish("error", session, e.to_string()),
-        Err(_) => return finish("timeout", session, format!("killed after {}s", job.timeout_secs)),
-    };
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut sid = session;
-    let mut last = String::new();
-    for l in stdout.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
-        match v.get("type").and_then(Value::as_str) {
-            Some("session_info") => sid = v.get("session_id").and_then(Value::as_str).map(str::to_string).or(sid),
+    let (r, mut w) = socket.into_split();
+    let cmd = json!({"id":1, "type":"scheduled_run", "job":job});
+    w.write_all(format!("{cmd}\n").as_bytes()).await?;
+    let line = BufReader::new(r).lines().next_line().await?.context("lost acknowledgement from the session")?;
+    let resp: Value = serde_json::from_str(&line)?;
+    if resp["success"] != true { bail!("{}", resp["error"].as_str().unwrap_or("live job rejected")); }
+    Ok(Some(serde_json::from_value(resp["data"].clone())?))
+}
+
+/// Read the event stream incrementally. A scheduled job may produce hours
+/// of tool logs, but only the last answer and terminal record are needed.
+#[derive(Default)]
+struct Capture {
+    session: Option<String>,
+    last: String,
+    result: Option<Value>,
+}
+
+impl Capture {
+    fn line(&mut self, l: &str) {
+        let Ok(v) = serde_json::from_str::<Value>(l) else { return };
+        match v["type"].as_str() {
+            Some("session_info") => self.session = v["session_id"].as_str().map(str::to_owned),
+            Some("run_result") => self.result = Some(v),
             Some("message_end") => {
-                let t = v.pointer("/message/parts").and_then(Value::as_array).into_iter().flatten().filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n");
-                if !t.trim().is_empty() {
-                    last = t;
-                }
+                let text = v.pointer("/message/parts").and_then(Value::as_array).into_iter().flatten()
+                    .filter_map(|p| (p["type"] == "text").then(|| p["text"].as_str()).flatten()).collect::<Vec<_>>().join("\n");
+                if !text.trim().is_empty() { self.last = text.chars().take(500).collect(); }
             }
             _ => {}
         }
     }
-    let summary: String = last.chars().take(500).collect();
-    if out.status.success() {
-        finish("ok", sid, summary)
-    } else {
-        let err = String::from_utf8_lossy(&out.stderr);
-        finish("error", sid, if summary.is_empty() { err.chars().take(500).collect() } else { summary })
+}
+
+async fn capture(mut child: tokio::process::Child) -> Result<(std::process::ExitStatus, Capture, String)> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut err = child.stderr.take().unwrap();
+    let output = async {
+        let mut result = Capture::default();
+        while let Some(line) = lines.next_line().await? { result.line(&line); }
+        Ok::<_, std::io::Error>(result)
+    };
+    let errors = async {
+        let mut buf = [0; 4096];
+        let mut tail = Vec::new();
+        loop {
+            let n = err.read(&mut buf).await?;
+            if n == 0 { break; }
+            tail.extend_from_slice(&buf[..n]);
+            if tail.len() > 8192 { tail.drain(..tail.len() - 4096); }
+        }
+        Ok::<_, std::io::Error>(String::from_utf8_lossy(&tail).trim().to_string())
+    };
+    Ok(tokio::try_join!(child.wait(), output, errors)?)
+}
+
+/// Run one job to completion; returns the run record.
+pub async fn run_job(job: &Job) -> Run {
+    let started_at = Utc::now();
+    let session = job.target.strip_prefix("session:").map(str::to_string);
+    let fail = |status: &str, summary: String| Run {
+        job_id: job.id.clone(), started_at, ended_at: Utc::now(), status: status.into(),
+        session_id: session.clone(), summary, result: None,
+    };
+    let limit = Duration::from_secs(job.timeout_secs.max(1).saturating_add(15));
+    if let Some(sid) = session.as_ref().filter(|_| !job.worktree) {
+        match tokio::time::timeout(limit, live_run(sid, job)).await {
+            Ok(Ok(Some(r))) => return r,
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => return fail("error", e.to_string()),
+            Err(_) => return fail("timeout", "live session did not return a result".into()),
+        }
     }
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("bp"));
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.arg(format!("--print={}", message_for(job))).arg("--json").arg(format!("--cwd={}", job.cwd.display()))
+        .arg(format!("--timeout={}", job.timeout_secs.max(1))).arg(format!("--origin=cron:{}", job.id));
+    if let Some(sid) = &session { cmd.arg("--resume").arg(sid); }
+    if let Some(m) = &job.model { cmd.arg("--model").arg(m); }
+    if job.worktree {
+        let slug = format!("cron-{}-{}", job.id, bp_core::session::new_session_id());
+        cmd.arg(format!("--worktree={slug}"));
+    }
+    if let Some(cap) = job.max_cost { cmd.arg(format!("--max-cost={cap}")); }
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return fail("error", format!("could not start bp: {e}")),
+    };
+    let (status, out, stderr) = match tokio::time::timeout(limit, capture(child)).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return fail("error", e.to_string()),
+        Err(_) => return fail("timeout", format!("worker unresponsive after {}s", limit.as_secs())),
+    };
+    if let Some(result) = out.result {
+        if status.code().is_some_and(|code| result["exit_code"] == code) {
+            return from_report(&job.id, started_at, result, &out.last);
+        }
+    }
+    let mut r = fail("error", if stderr.is_empty() { format!("worker exited {status} without a matching task result") } else { stderr });
+    if out.session.is_some() { r.session_id = out.session; }
+    r
 }
 
 /// The daemon loop: run what is due, sleep until the next or 15 s.
@@ -119,7 +229,7 @@ pub async fn daemon() -> Result<()> {
         for (mut job, skipped) in due {
             continue_target(&mut job);
             if skipped {
-                let _ = jobs::append_run(&Run { job_id: job.id.clone(), started_at: now, ended_at: now, status: "skipped".into(), session_id: None, summary: "previous run still going".into() });
+                let _ = jobs::append_run(&Run { job_id: job.id.clone(), started_at: now, ended_at: now, status: "skipped".into(), session_id: None, summary: "previous run still going".into(), result: None });
                 continue;
             }
             running.lock().unwrap().insert(job.id.clone());
@@ -326,6 +436,7 @@ pub fn add(
     worktree: bool,
     max_cost: Option<f64>,
     max_runs: Option<u32>,
+    timeout_secs: u64,
 ) -> Result<()> {
     let schedule = jobs::parse_every(expr)?;
     let cwd = cwd.canonicalize().with_context(|| format!("cwd {}", cwd.display()))?;
@@ -351,7 +462,7 @@ pub fn add(
         expires_at: None,
         max_runs,
         runs: 0,
-        timeout_secs: 1800,
+        timeout_secs,
         next_run_at: None,
         created_at: now,
         worktree,
@@ -454,13 +565,13 @@ pub fn keep(id: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn run_now(id: &str) -> Result<()> {
+pub async fn run_now(id: &str, json: bool) -> Result<i32> {
     let mut job = jobs::load()?.into_iter().find(|j| j.id == id).with_context(|| format!("no job {id}"))?;
     continue_target(&mut job);
     let r = run_job(&job).await;
     jobs::append_run(&r)?;
-    print_run(&r);
-    Ok(())
+    if json { println!("{}", serde_json::to_string(&r)?); } else { print_run(&r); }
+    Ok(r.result.as_ref().and_then(|v| v["exit_code"].as_i64()).unwrap_or(if r.status == "timeout" { 124 } else { 1 }) as i32)
 }
 
 fn print_run(r: &Run) {
@@ -476,8 +587,12 @@ fn print_run(r: &Run) {
     );
 }
 
-pub fn log(id: Option<&str>, n: usize) -> Result<()> {
+pub fn log(id: Option<&str>, n: usize, json: bool) -> Result<()> {
     let rs = jobs::runs(id, n);
+    if json {
+        for r in rs { println!("{}", serde_json::to_string(&r)?); }
+        return Ok(());
+    }
     if rs.is_empty() {
         println!("no runs");
     }
@@ -553,5 +668,41 @@ mod tests {
         assert_eq!(jobs[0].runs, 1);
         assert!(!jobs[0].enabled && jobs[0].next_run_at.is_none());
         assert!(take_due(&mut jobs, now + chrono::Duration::minutes(2), &HashSet::new()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn live_job_waits_for_verification_and_restores_the_sessions_budget() {
+        use bp_core::testkit;
+        let tmp = tempfile::tempdir().unwrap();
+        let _home = bp_core::session::tests_env::home(tmp.path());
+        let m = testkit::Mock::default();
+        m.push(testkit::text("done"));
+        let mut agent = bp_core::Agent::new(bp_core::AgentSetup {
+            model: testkit::model(&m.serve().await), cwd: tmp.path().to_path_buf(), system: "test".into(), thinking: None,
+            tools: Default::default(), hooks: vec![], session: None, messages: vec![], env: Default::default(),
+            instant_interrupt: true, retry: Default::default(), client: reqwest::Client::new(), compaction: Default::default(),
+            small_model: None, message_ids: vec![], snapshots: None, title_prompt: None,
+        });
+        agent.env.budget.set_limit(Some(5.));
+        let mut bg = crate::execution::Background::attach(&agent, bp_tools::fleet::Fleet::new());
+        let goal = crate::execution::shared_goal(None);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let me = crate::socket::Me { session_id: agent.session_id.clone(), cwd: agent.cwd.clone(), summary: Default::default(), jobs: Some(tx) };
+        let _listener = crate::socket::serve(me, agent.handle(), tokio::sync::mpsc::unbounded_channel().0).unwrap();
+        let job = Job {
+            id: "live".into(), name: "run".into(), schedule: Schedule::Every { secs: 60 }, cwd: agent.cwd.clone(),
+            prompt: "/goal --verify true".into(), model: None, target: format!("session:{}", agent.session_id),
+            created_by: "user".into(), enabled: true, expires_at: None, max_runs: None, runs: 0, timeout_secs: 10,
+            next_run_at: None, created_at: Utc::now(), worktree: false, max_cost: Some(1.),
+        };
+        let started = tokio::spawn(async move { run_job(&job).await });
+        let Some(crate::tui::Job::Scheduled(work)) = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap() else { panic!("expected a live job") };
+        assert!(!started.is_finished());
+        work.execute(&mut agent, &mut bg, &goal).await;
+        let r = started.await.unwrap();
+        assert_eq!(r.status, "verified");
+        assert_eq!(r.result.unwrap()["verification"]["exit_code"], 0);
+        assert_eq!(agent.env.budget.snapshot().limit_usd, Some(5.0));
+        assert_eq!(m.requests().len(), 1);
     }
 }

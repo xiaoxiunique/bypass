@@ -11,7 +11,8 @@ use bp_core::session::{self, Header, SessionFile};
 use bp_core::tool::RunEnv;
 use bp_core::{Agent, AgentSetup, Config, PendingInput, RetryPolicy};
 use bp_llm::{Model, ThinkingLevel};
-use bp_tools::agents::{oracle_description, ChildOutcome, Progress, Subagents, EXPLORE_DESCRIPTION, EXPLORE_PROMPT, FORK_DESCRIPTION, GENERAL_DESCRIPTION, ORACLE_PROMPT};
+use bp_tools::agents::{oracle_description, ChildOutcome, Isolation, Progress, Subagents, EXPLORE_DESCRIPTION, EXPLORE_PROMPT, FORK_DESCRIPTION, GENERAL_DESCRIPTION, ORACLE_PROMPT};
+use crate::worktree::WorktreeGuard;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -19,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 /// Steps a child may take before it must summarize.
 const CHILD_MAX_STEPS: u32 = 60;
 
+#[derive(Clone)]
 pub struct Children {
     pub cfg: Config,
     pub model: Model,
@@ -64,6 +66,52 @@ pub fn pick_oracle(cfg: &Config, registry: &bp_llm::Registry) -> Option<Model> {
 const FORK_HEAD: &str = "[You are a fork of the agent whose conversation is above, started by it for one part of the work. Do only this part. Your final answer goes back to the agent that started you (nothing else you write reaches it): say what you did, what you found and anything left open. You cannot start agents, ask the user questions or change the task list.]";
 
 impl Children {
+    fn requires_worktree(&self, kind: &str) -> bool {
+        if self.cfg.isolate_agents != Some(true) || matches!(kind, "explore" | "oracle") { return false; }
+        use bp_tools::agent_files::AgentTools;
+        match self.custom.iter().find(|a| a.name == kind).map(|a| &a.tools) {
+            Some(AgentTools::ReadOnly) => false,
+            Some(AgentTools::Only(list)) => list.iter().any(|n| matches!(n.as_str(), "write" | "edit" | "apply_patch" | "bash" | "test" | "check")),
+            _ => true,
+        }
+    }
+
+    /// A fresh child gets its own checkout when requested. A resumed child
+    /// follows its session's checkout, even when the caller omits isolation.
+    fn checkout(&self, file: Option<&SessionFile>, entries: &[session::Entry], isolation: Option<Isolation>) -> anyhow::Result<Option<WorktreeGuard>> {
+        let previous = entries.iter().rev().find_map(|e| match &e.body {
+            session::EntryBody::Custom { kind, data } if kind == "task_worktree" => Some(data),
+            _ => None,
+        });
+        if let Some(f) = file {
+            if isolation.is_some_and(|i| (i == Isolation::Worktree) != previous.is_some()) {
+                anyhow::bail!("a resumed child cannot change isolation; start a new task");
+            }
+            if let Some(data) = previous {
+                let saved: bp_tools::fleet::Worktree = serde_json::from_value(data.clone())?;
+                return WorktreeGuard::resume(&self.cwd, &saved).map(Some);
+            }
+            if std::fs::canonicalize(&f.header.cwd)? != self.cwd.canonicalize()? {
+                anyhow::bail!("the previous task belongs to a different checkout");
+            }
+        }
+        if isolation != Some(Isolation::Worktree) { return Ok(None); }
+        let name = format!("agent-{}", session::new_session_id());
+        Ok(Some(WorktreeGuard::enter(&self.cwd, Some(&name))?))
+    }
+
+    fn in_worktree(&self, wt: &WorktreeGuard) -> Self {
+        let cwd = wt.work_cwd.clone();
+        let profiles = bp_tools::profile::detect(&cwd);
+        Self {
+            env_lines: bp_tools::profile::env_line(&profiles, &cwd).into_iter().collect(),
+            workspace: bp_tools::survey::survey(&cwd).section(),
+            lsp: self.lsp.as_ref().map(|_| bp_tools::lsp::Lsp::new(cwd.clone(), std::time::Duration::from_secs(self.cfg.lsp.idle_shutdown_secs.unwrap_or(600)))),
+            cwd,
+            ..self.clone()
+        }
+    }
+
     /// A side conversation (`/side`): the session's last request as it was
     /// sent, a boundary, then the user's questions. Same model, system and
     /// tool list (so the provider serves the prefix from its cache), and the
@@ -191,7 +239,9 @@ impl Children {
                 tools.remove(&name);
             }
         }
-        (tools, b.hooks, built.instruction_files, format!("{}\n\n{}", built.text, self.workspace))
+        let mut hooks = b.hooks;
+        hooks.push(self.env.budget.clone());
+        (tools, hooks, built.instruction_files, format!("{}\n\n{}", built.text, self.workspace))
     }
 }
 
@@ -203,10 +253,15 @@ impl Subagents for Children {
             kinds.push(("oracle".into(), oracle_description(&m.label())));
         }
         kinds.extend(self.custom.iter().map(|a| (a.name.clone(), a.description.clone())));
+        for (name, description) in &mut kinds {
+            if self.requires_worktree(name) {
+                description.push_str(" This session requires an independent worktree for this kind of task. No uncommitted parent files are included.");
+            }
+        }
         kinds
     }
 
-    async fn run(&self, kind: &str, prompt: &str, task_id: Option<&str>, parent: &str, cancel: CancellationToken, progress: Arc<dyn Fn(Progress) + Send + Sync>) -> Result<ChildOutcome, String> {
+    async fn run(&self, kind: &str, prompt: &str, task_id: Option<&str>, parent: &str, isolation: Option<Isolation>, cancel: CancellationToken, progress: Arc<dyn Fn(Progress) + Send + Sync>) -> Result<ChildOutcome, String> {
         // A fork: the parent's last request as it was sent, then its part.
         let fork = if kind == "fork" {
             if task_id.is_some() {
@@ -231,31 +286,58 @@ impl Subagents for Children {
             None => None,
         };
         let model = fork.as_ref().map(|s| s.model.clone()).or_else(|| oracle.clone()).or_else(|| own.clone()).unwrap_or_else(|| self.current_model());
-        let (tools, hooks, _files, system) = self.tools_for(if fork.is_some() { "general" } else { kind }, &model);
-        let system = fork.as_ref().map(|s| s.system.clone()).unwrap_or(system);
-        let mut messages = Vec::new();
-        let mut ids = Vec::new();
-        let file = match task_id {
-            Some(id) => {
+        let isolation = if self.requires_worktree(kind) {
+            Some(Isolation::Worktree)
+        } else if task_id.is_none() {
+            isolation.or_else(|| self.custom.iter().find(|a| a.name == kind).and_then(|a| a.isolation))
+        } else { isolation };
+        let owner = self.clone();
+        let resume = task_id.map(str::to_owned);
+        let parent_id = parent.to_string();
+        let (existing, entries, guard) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let (file, entries) = if let Some(id) = resume.as_deref() {
                 let p = session::find_by_id(id).ok_or_else(|| format!("no subagent session {id}"))?;
                 let (f, entries) = SessionFile::open(&p).map_err(|e| e.to_string())?;
-                (messages, ids) = session::build_context_with_ids(&session::branch(&entries, f.leaf.as_deref()));
-                f
-            }
+                if f.header.parent_session.as_deref() != Some(&parent_id) {
+                    return Err("task_id must identify one of this session's own children".into());
+                }
+                (Some(f), entries)
+            } else { (None, Vec::new()) };
+            let guard = owner.checkout(file.as_ref(), &entries, isolation).map_err(|e| format!("child checkout: {e:#}"))?;
+            Ok((file, entries, guard))
+        }).await.map_err(|e| e.to_string())??;
+        let isolated = guard.as_ref().map(|wt| self.in_worktree(wt));
+        let child = isolated.as_ref().unwrap_or(self);
+        let (tools, mut hooks, _files, system) = child.tools_for(if fork.is_some() { "general" } else { kind }, &model);
+        if let Some(w) = &guard {
+            hooks.push(Arc::new(crate::worktree::IsolatedFiles { root: w.worktree_path.clone(), cwd: child.cwd.clone() }));
+        }
+        let system = fork.as_ref().map(|s| s.system.clone()).unwrap_or(system);
+        let (mut messages, mut ids) = session::build_context_with_ids(&session::branch(&entries, None));
+        let fix = session::missing_tool_results(&messages);
+        ids.extend(fix.iter().map(|_| None));
+        messages.extend(fix);
+        let mut file = match existing {
+            Some(f) => f,
             None => SessionFile::create_with(Header {
                 kind: "session".into(),
                 version: session::VERSION,
                 id: session::new_session_id(),
                 timestamp: session::now(),
-                cwd: self.cwd.to_string_lossy().into_owned(),
-                git_root: bp_core::config::git_root(&self.cwd).map(|p| p.to_string_lossy().into_owned()),
-                git_branch: None,
+                cwd: child.cwd.to_string_lossy().into_owned(),
+                git_root: bp_core::config::git_root(&child.cwd).map(|p| p.to_string_lossy().into_owned()),
+                git_branch: guard.as_ref().map(|wt| wt.branch.clone()),
                 parent_session: Some(parent.to_string()),
                 forked_from: None,
                 origin: Some(format!("task:{parent}")),
             })
             .map_err(|e| e.to_string())?,
         };
+        if let Some(wt) = &guard {
+            let info = wt.info();
+            file.append(session::EntryBody::Custom { kind: "task_worktree".into(), data: serde_json::json!(info) }).map_err(|e| e.to_string())?;
+            progress(Progress::Worktree(info));
+        }
         let child_id = file.header.id.clone();
         let shared: SharedSession = Arc::new(Mutex::new(file));
         if let Some(s) = &fork {
@@ -265,7 +347,7 @@ impl Subagents for Children {
         let mut agent = Agent::new(AgentSetup {
             model: model.clone(),
             thinking: fork.as_ref().map(|s| s.thinking).unwrap_or(if oracle.is_some() || own.is_some() { None } else { self.thinking }),
-            cwd: self.cwd.clone(),
+            cwd: child.cwd.clone(),
             system,
             tools,
             hooks,
@@ -294,6 +376,10 @@ impl Subagents for Children {
             }
             None => prompt.to_string(),
         };
+        let prompt = if let Some(wt) = &guard {
+            format!("{}\n\n[Isolated Git worktree: {}. Your working directory is {}. It starts at {} without the parent's uncommitted files. Use paths relative to this checkout even if inherited history refers to a different checkout. Keep all edits here. Leave changes for the parent to review, do not merge them.]",
+                prompt, wt.worktree_path.display(), child.cwd.display(), wt.base_head)
+        } else { prompt };
         let h = agent.handle();
         progress(Progress::Started { session: child_id.clone(), handle: h.clone() });
         // What it does, for the parent's panel: the tool it runs, its context.
@@ -318,6 +404,13 @@ impl Subagents for Children {
         h.set_parent_cancel(cancel);
         let out = agent.run_until_idle(PendingInput::new(prompt.as_str())).await;
         watch_events.abort();
+        if let Some(wt) = guard {
+            bp_tools::terminals::global().shutdown_owner(&child_id).await;
+            if let Some(lsp) = &child.lsp { lsp.shutdown_all().await; }
+            let info = tokio::task::spawn_blocking(move || wt.finish_child()).await.map_err(|e| e.to_string())?;
+            agent.handle().append_custom("task_worktree", serde_json::json!(info));
+            progress(Progress::Worktree(info));
+        }
         let tokens = out.usage.context_tokens();
         match out.reason {
             bp_types::TurnEndReason::Aborted => Err("aborted".into()),
@@ -341,6 +434,54 @@ fn activity(name: &str, args: &serde_json::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_isolated_writers_keep_separate_checkouts_and_resume_in_place() {
+        use bp_core::{testkit, Tool, ToolCtx};
+        use bp_tools::agents::TaskTool;
+        use serde_json::json;
+
+        let home = tempfile::tempdir().unwrap();
+        let _g = session::tests_env::home(home.path());
+        let repo = tempfile::tempdir().unwrap();
+        crate::worktree::tests::init_repo(repo.path());
+        std::fs::write(repo.path().join("a.txt"), "parent change").unwrap();
+        let mock = testkit::Mock::default();
+        let model = testkit::model(&mock.serve().await);
+        mock.respond_with(|r| {
+            let users = testkit::user_texts(r);
+            if users.len() == 1 && !r["messages"].as_array().unwrap().iter().any(|m| m["role"] == "tool") {
+                let name = users[0].lines().find(|s| matches!(*s, "one" | "two")).unwrap();
+                testkit::call("w", "write", json!({"filePath":"a.txt","content":name}))
+            } else { testkit::text("ready") }
+        });
+        let fleet = bp_tools::fleet::Fleet::new();
+        let env = Arc::new(RunEnv::default());
+        let child = Arc::new(Children {
+            cfg: Config::default(), model, thinking: None, cwd: repo.path().to_path_buf(), env: env.clone(),
+            client: reqwest::Client::new(), lsp: None, env_lines: vec![], cli_tools: vec![], workspace: String::new(),
+            parent_sent: Default::default(), oracle: None, fleet: fleet.clone(), custom: vec![],
+            reverse: bp_tools::reverse::ReverseController::new(repo.path().to_path_buf(), false),
+        });
+        let tool = TaskTool { agents: child, fleet: fleet.clone() };
+        let ctx = ToolCtx { cwd: repo.path().into(), session_id: "parent".into(), call_id: "t".into(), cancel: CancellationToken::new(), steered: CancellationToken::new(), env };
+        let args = |s| json!({"prompt":s, "subagent_type":"general","description":"write","isolation":"worktree","run_in_background":false});
+        let (a, b) = tokio::join!(tool.execute(args("one"), &ctx), tool.execute(args("two"), &ctx));
+        assert!(!a.is_error && !b.is_error, "{a:?} {b:?}");
+        assert_eq!(std::fs::read_to_string(repo.path().join("a.txt")).unwrap(), "parent change");
+        assert_ne!(a.metadata["worktree"]["branch"], b.metadata["worktree"]["branch"]);
+        for (result, expected) in [(&a, "one"), (&b, "two")] {
+            let wt = &result.metadata["worktree"];
+            assert_eq!(wt["overlaps"], json!(["a.txt"]));
+            let dir = std::path::Path::new(wt["cwd"].as_str().unwrap());
+            assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), expected);
+            assert!(fleet.preview(result.metadata["agent"].as_str().unwrap()).unwrap().contains("Isolated worktree"));
+        }
+        let resumed = tool.execute(json!({"prompt":"check","subagent_type":"general","task_id":a.metadata["agent"],"run_in_background":false}), &ctx).await;
+        assert!(!resumed.is_error, "{resumed:?}");
+        assert_eq!(resumed.metadata["worktree"]["path"], a.metadata["worktree"]["path"]);
+        assert_eq!(resumed.metadata["task_id"], a.metadata["task_id"]);
+    }
 
     #[test]
     fn child_tools_follow_the_model_used_for_the_child() {
@@ -389,7 +530,7 @@ mod tests {
         let cfg = Config::parse("[provider.p]\nbase_url = \"http://example.test/v1\"\nmodels = [\"deepseek-v4.1-flash\"]\n").unwrap();
         let model = cfg.resolve_model("p/deepseek-v4.1-flash", &bp_llm::Registry::builtin()).unwrap();
         let temp = tempfile::tempdir().unwrap();
-        let def = |name: &str, tools| AgentDef { name: name.into(), description: format!("{name} things"), model: None, tools, prompt: format!("You are {name}."), path: PathBuf::new() };
+        let def = |name: &str, tools| AgentDef { name: name.into(), description: format!("{name} things"), model: None, tools, isolation: None, prompt: format!("You are {name}."), path: PathBuf::new() };
         let children = Children {
             cfg, model: model.clone(), thinking: None, cwd: temp.path().to_path_buf(), env: Arc::new(Default::default()),
             client: reqwest::Client::new(), lsp: None, env_lines: vec![], cli_tools: vec![], workspace: String::new(),

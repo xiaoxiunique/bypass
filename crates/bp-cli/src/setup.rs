@@ -31,6 +31,7 @@ pub struct SetupOptions {
     pub interactive: bool,
     /// Offer the question tool without a UI: `--rpc`, whose client answers.
     pub ask_user: bool,
+    pub isolate_agents: bool,
     /// Load the resumed session without opening it: nothing is written to
     /// it, no MCP server, hook or snapshot starts. For asking a closed
     /// session (`/ask`).
@@ -101,7 +102,7 @@ pub fn today() -> String {
 
 /// The session file `--resume` names: a path, an id (or its prefix), else
 /// the one session whose title holds it.
-fn resume_path(id: &str) -> Result<PathBuf> {
+pub(crate) fn resume_path(id: &str) -> Result<PathBuf> {
     if Path::new(id).is_file() {
         return Ok(PathBuf::from(id));
     }
@@ -127,13 +128,52 @@ fn resume_path(id: &str) -> Result<PathBuf> {
     }
 }
 
+/// Copy the visible conversation, not executable pending inputs, undo
+/// points, live goals, or references into a different snapshot store.
+pub fn fork_session(source: &Path, cwd: &Path, title: Option<&str>, origin: Option<String>) -> Result<String> {
+    use session::EntryBody;
+    let (mut header, entries) = session::read(source)?;
+    let path = session::branch(&entries, None);
+    let same = Path::new(&header.cwd) == cwd;
+    header.forked_from = Some(header.id);
+    header.parent_session = None;
+    header.id = session::new_session_id();
+    header.timestamp = session::now();
+    header.origin = origin;
+    header.cwd = cwd.to_string_lossy().into_owned();
+    if !same {
+        header.git_root = config::git_root(cwd).map(|r| r.to_string_lossy().into_owned());
+        header.git_branch = None;
+    }
+    let mut file = SessionFile::create_with(header)?;
+    if let Some((text, date)) = session::stored_system(&path).filter(|_| same) {
+        file.append(EntryBody::Custom { kind: "system".into(), data: serde_json::json!({"text":text,"date":date}) })?;
+    }
+    for message in session::build_context(&path) {
+        file.append(EntryBody::Message { message })?;
+    }
+    if let Some(model) = session::last_model(&path) {
+        if let Some((provider, model)) = model.split_once('/') {
+            file.append(EntryBody::ModelChange { provider: provider.to_string(), model: model.to_string() })?;
+        }
+    }
+    if let Some(level) = session::last_thinking(&path) {
+        file.append(EntryBody::Custom { kind: "thinking".into(), data: serde_json::json!({"level":level}) })?;
+    }
+    if let Some(title) = title {
+        file.append(EntryBody::Title { title: title.to_string(), source: "user".into() })?;
+    }
+    Ok(file.header.id)
+}
+
 pub fn build(o: &SetupOptions) -> Result<Built> {
     let resume = o.resume.as_deref().map(resume_path).transpose()?;
     // A resumed session goes back to the project it ran in, wherever bp was
     // started from: its tools, config and AGENTS.md are that project's.
     let home = resume.as_deref().and_then(|p| session::read_header(p).ok()).map(|h| PathBuf::from(h.cwd)).filter(|d| d.is_dir());
     let cwd = std::fs::canonicalize(home.as_deref().unwrap_or(&o.cwd)).with_context(|| format!("cwd {}", o.cwd.display()))?;
-    let cfg = Config::load(&cwd)?;
+    let mut cfg = Config::load(&cwd)?;
+    if o.isolate_agents { cfg.isolate_agents = Some(true); }
     crate::goal::set_auto_max_turns(cfg.auto_max_turns);
     let registry = config::registry()?;
     let spec = match &o.model {
@@ -253,7 +293,9 @@ pub fn build(o: &SetupOptions) -> Result<Built> {
         .unwrap_or_else(session::new_session_id);
 
     let state = config::state_dir();
+    let budget = Arc::new(bp_core::budget::Budget::new(o.max_cost));
     let env = Arc::new(RunEnv {
+        budget: budget.clone(),
         shims_dir: crate::shims::ensure(&state.join("shims")),
         truncate_dir: state.join("truncate"),
         has_task_tool: false,
@@ -401,7 +443,6 @@ pub fn build(o: &SetupOptions) -> Result<Built> {
             mcp.eager();
         }
     }
-    let budget = Arc::new(bp_core::budget::Budget::new(o.max_cost));
     hooks.push(budget.clone() as Arc<dyn Hooks>);
     let lifecycle = if o.read_only { None } else { Lifecycle::new(bp_core::lifecycle::prefix_from_env(), cfg.hooks.clone(), session_id.clone(), cwd.clone()).map(Arc::new) };
     if let Some(l) = &lifecycle {
@@ -451,7 +492,14 @@ pub fn build(o: &SetupOptions) -> Result<Built> {
         agent.session_id = id;
         agent.publish_context();
     }
-    budget.attach(agent.handle());
+    let events = agent.handle().events;
+    let abort = agent.handle().abort_signal();
+    let children_weak = Arc::downgrade(&fleet);
+    budget.on_limit(move |message| {
+        let _ = events.send(bp_types::AgentEvent::Notice { message });
+        abort();
+        if let Some(f) = children_weak.upgrade() { f.cancel_pending(); }
+    });
     if let Some(q) = &questions {
         q.attach(agent.handle().events.clone());
     }

@@ -19,14 +19,16 @@ Full reference for `bp`'s CLI, TUI, providers, tools, parallel work, autonomous 
 ```sh
 bp                         # interactive TUI in the current directory
 bp --worktree [name]       # run in an isolated git worktree under ~/.bp/worktrees/
-bp --max-cost 2.0          # enforce a hard USD spend cap for this session
+bp --isolate-agents        # require separate Git worktrees for writable children
+bp --max-cost 2.0          # share a $2 estimated budget across the run
 bp --reverse               # start in Reverse Mode (docs/REVERSE_MODE_SOP.md)
 bp reverse pack status|list [--platform …] [--phase …] [--tag …]   # the playbook pack and local overlays
 bp -c                      # continue this directory's latest session
 bp --resume <id|keyword>   # a session by id, id prefix or title keyword
 bp --model provider/model  # pick the model for this run
 bp -p "prompt"             # one prompt headless, final answer on stdout
-bp -p "prompt" --json      # ... every event as a JSON line
+bp -p "prompt" --json      # JSONL events including a final run_result before agent_end
+bp -p "prompt" --timeout 600  # overall task deadline in seconds
 bp --rpc                   # JSONL commands on stdin, events on stdout
 
 bp init                    # check and set up: PATH, models, scheduler, MCP; offers to brew-install missing rg, fd, uv, bun, jq, sd, ast-grep, yq, gh, shellcheck
@@ -38,12 +40,31 @@ bp export <id> --md
 bp export <id> --context <name>   # handoff summary for another agent (<name>.md)
 bp stats --since 7d
 bp mcp [list | enable <name> | disable <name> | remove <name>]
-bp cron add "0 9 * * 1-5" --prompt "…" --cwd ~/proj [--model …] [--continue-session] [--worktree] [--max-cost 0.50] [--max-runs 10]
-bp cron list | log [id] | run <id> | pause <id> | resume <id> | rm <id>
+bp cron add "0 9 * * 1-5" --prompt "…" --cwd ~/proj [--model …] [--continue-session] [--worktree] [--max-cost 0.50] [--max-runs 10] [--timeout 1800]
+bp cron list | log [id] [--json] | run <id> [--json] | pause <id> | resume <id> | rm <id>
 bp scheduler install | uninstall | status | logs
 ```
 
 In `-p` mode `/goal …`, `/auto …`, `/init`, `/review`, `/features`, and `/skill-name …` work as in the TUI.
+
+## Execution results
+
+Use `bp -p` for a single submission. With `--json`, read the `run_result` event before `agent_end`. It describes the full run, including child delivery and any verification. Plain text mode keeps the model's answer on stdout and returns the same exit code. RPC clients receive this event before `state.message == "settled"`.
+
+| Exit | Status | Meaning |
+|---|---|---|
+| 0 | `completed` | Model finished, or an independent judge or supervisor accepted the result |
+| 0 | `verified` | The verification command exited zero and any additional condition was met |
+| 1 | `error`, `doom_loop` | Execution failed |
+| 3 | `max_steps`, `max_turns` | Work stopped at a configured limit |
+| 4 | `budget_exceeded`, `budget_unknown` | Cap reached or a capped request could not be priced |
+| 5 | `needs_input`, `goal_unmet` | Supervisor needs the user, or judge considers the goal impossible |
+| 124 | `timeout` | Run deadline expired or the final allowed verification timed out |
+| 130 | `aborted` | Interrupted |
+
+The result includes `session_id`, `client_id`, `cwd`, `reason`, `duration_ms`, `turns`, `steps`, `requests`, `usage`, `cost_usd`, `total_cost_usd`, `unpriced_requests`, `subagents`, `worktrees` and the latest `verification` record. `files` and `files_changed` cover parent file changes recorded by snapshots. Changes in independent checkouts are listed separately. Each saved session records the result outside the model context.
+
+Use `--max-cost` to set a USD limit on the current run or RPC session. The ledger counts model usage reported by the parent, children, supervision, verification judges, summaries, titles, side calls and model-backed web tools. It uses each model's configured prices. Already-sent requests may overshoot. A missing price or usage report stops capped runs. Uncapped runs count those requests as unpriced. Raising a numeric limit or disabling the cap allows new work. A new process or session starts a fresh ledger. External API charges, search service fees and incomplete streams without usage may be absent from the estimate.
 
 ## The TUI
 
@@ -74,7 +95,7 @@ The leading slash is optional: a line starting with a command name opens the men
 | `/thinking <off\|low\|medium\|high\|max>` | Thinking effort level (persisted with the session) |
 | `/status` | Model, mode, context usage, speed, cache hit rate, estimated cost at list prices |
 | `/cache` | Prompt Cache X-Ray: hit rate, savings vs. miss cost, and exact byte-level prefix divergence |
-| `/budget [usd\|off]` | View, set, or clear the hard USD spend cap for this session |
+| `/budget [usd\|off]` | View, set, or clear the shared estimated USD budget |
 | `/reverse [on\|off\|status\|pack]` | Reverse Mode for authorized targets: before the Startup Gate is locked, files are written only under `.bp/reverse/` or a temp dir and bash runs read-only probes; graded evidence and a 3-strike breaker on dynamic hooking; state in `.bp/reverse/state.json`. `on` mid-session adds the `reverse` tool once (one full re-read); see docs/REVERSE_MODE_SOP.md |
 | `/compact` | Summarize the conversation to free context |
 | `/export [file]` | Save session as Markdown (`bp-<id>.md` by default); works mid-turn |
@@ -84,10 +105,10 @@ The leading slash is optional: a line starting with a command name opens the men
 | `/rename [title]` | Name the session (or auto-title from the cached prefix when given no argument) |
 | `/mcp` | Toggle MCP servers for this session (Space toggles, Enter applies, Esc cancels) |
 | `/tui` | Toggle task list, summary, thinking, diffs, and stats (saved to `config.toml`) |
-| `/agents` · `/agent <id> <msg\|stop>` | List, steer, or stop background subagents |
+| `/agents` · `/agent <id> [diff\|msg\|stop]` | List agents, inspect one result or diff, steer or stop a child |
 | `/side [question]` | Side conversation on this session's cached context (Cmd+; or Esc switches, Ctrl+C closes; alias `/btw`) |
 | `/ask <project> <question>` | Ask another live or closed `bp` session |
-| `/goal [--verify "<cmd>"] <cond>\|clear` | Work until deterministic verify command and/or evaluator condition passes |
+| `/goal [--verify "<cmd>"] [--verify-timeout 10m] [--max-turns 6] [condition]\|clear` | Work until deterministic verify command and/or evaluator condition passes |
 | `/loop [--quiet\|--persist] [--max N] [--after 5m] [interval\|"cron"] <prompt>` | Repeat a prompt on an interval, cron, or self-paced schedule; `--quiet` runs isolated and stays silent on `NO_CHANGE`; `pause`/`resume`/`run`/`stop` manage loops and session `schedule` jobs |
 | `/auto [goal\|stop\|add <note>]` | Supervised multi-turn execution; `add` appends standing instructions |
 | `/summary [on\|off]` | Toggle the two-line status summary above the input |
@@ -177,12 +198,32 @@ After edits, files are formatted with the project's formatter (`rustfmt`, `gofmt
 - **`/side` (`/btw`)**: opens a side conversation on the cached prefix while the main turn keeps running (`Cmd+;` / `Ctrl+;` toggles, nothing persisted).
 - **`/ask <project> <question>`**: queries another live `bp` session over its Unix socket (or loads the project's latest session on disk read-only).
 
+### Isolated subagents
+
+The `task` tool accepts `isolation: "worktree"`. Set the same field in a custom agent's front matter to change that agent's default. Other children use `shared`. The per-task field takes precedence for a new child. Omit it for an existing `task_id`.
+
+To require isolation for all writable children, use `bp --isolate-agents` or set `isolate_agents = true` in config.toml. This overrides a request for a shared checkout. The built-in `explore` and `oracle` agents and read-only custom roles keep their ordinary behavior.
+
+```json
+{"description":"Implement parser","subagent_type":"general","prompt":"Implement the parser and run the unit tests.","isolation":"worktree","run_in_background":true}
+```
+
+Each isolated child gets a branch under `bp/agent-*` and a checkout under `~/.bp/worktrees/`, preserving the repository-relative working directory. The checkout starts at Git HEAD, without uncommitted parent changes. A repository with a commit is required. File editors reject paths outside the checkout, including move destinations. Shell commands retain normal host access. A worktree is not a security boundary.
+
+A clean checkout is removed. A child with changes or commits keeps its checkout on completion, cancellation or failure. Resuming a retained child reopens that checkout. Resuming a clean child recreates its checkout at the original base. Fork agents retain the existing restriction against resuming a completed fork.
+
+Use `/agent a1` or `task_result` to get the branch, path, starting commit, changed files and possible overlaps. Overlapping paths warrant review even when Git could merge the changes. `/agent a1 diff` or RPC `agent.diff` shows a bounded preview that includes untracked additions without staging them. Review the child changes, integrate the selected changes into the parent and run verification there. bp never merges a child's branch automatically.
+
+With `bp --worktree --resume <id>`, bp copies the visible conversation to a new session rooted in the new checkout. Its tools stay in the new working directory. The source session keeps its history and undo points.
+
 ## Running on its own
 
 - **`/goal <condition>`**: a separate evaluator checks after each turn whether the goal is met, not yet met, or impossible.
 - **`/auto [goal]`**: a supervisor running on the session's cached prefix writes the next instruction after every turn (up to `auto_max_turns`, default 100), answers agent questions, and survives restarts via `--resume`. `/auto add <note>` injects standing instructions.
 - **`/loop [--quiet] [--persist] [--max N] [--after 5m] [interval|"cron"] <prompt>`**: unified session & persistent scheduler. Supports fixed intervals (`5m`, `1h30m`), 5-field cron (`"*/10 * * * *"`, `@hourly`), or self-paced `NEXT: <1m–1h>` runs. `--quiet` runs in an isolated lightweight context and stays silent on `NO_CHANGE` (no transcript bloat), alerting only when something changes. Active loops checkpoint into the session file for `--resume`, auto-pause on Esc or 3 consecutive errors, and show live countdowns in the status bar. Manage with `/loop pause|resume|run|stop [id]`.
-- **`bp cron` & `bp scheduler`**: persistent scheduled prompts in `~/.bp/jobs.json` (`launchd` on macOS, or `bp scheduler run` via systemd/cron on Linux; active sessions also execute their own due `schedule` jobs in-process without needing a daemon). Supports `--worktree` (isolated git worktree per run) and `--max-cost <usd>` (hard per-run spend cap).
+- **`bp cron` & `bp scheduler`**: persistent scheduled prompts in `~/.bp/jobs.json` (`launchd` on macOS, or `bp scheduler run` via systemd/cron on Linux; active sessions also execute their own due `schedule` jobs in-process without needing a daemon). Supports `--worktree` (isolated git worktree per run) and `--max-cost <usd>` (estimated per-run budget).
+
+A live TUI receives a scheduled run on its own runner queue. The scheduler waits for a terminal result. If the connection breaks after dispatch, it records the failure without submitting the same prompt again. Worktree jobs always run in a separate process. `bp cron run <id> --json` emits a single run record and propagates the task exit code. `bp cron log [id] --json` prints one record per line, including the nested result when available. The scheduler deadline defaults to 1,800 seconds per run.
 
 ## Context and the prompt cache
 
@@ -220,6 +261,7 @@ Configure `[hooks]` in `config.toml` or set `BP_LIFECYCLE_COMMAND` (a JSON argv 
 | `small_model` | session model | Titles, `/goal` checks, fallback compaction |
 | `thinking` | per model | `off`, `low`, `medium`, `high`, `max` |
 | `auto_max_turns` | `100` | Turn cap for `/auto` |
+| `isolate_agents` | `false` | Require independent Git worktrees for writable task agents |
 | `search_model` / `oracle_model` | auto-picked | Model for `web_search`/`web_fetch` / `oracle` |
 | `memory` | `true` | Per-project persistent memory |
 | `mcp_all_on` | `false` | Make all configured MCP servers available in new sessions |

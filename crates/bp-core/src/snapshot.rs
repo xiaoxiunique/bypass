@@ -85,13 +85,34 @@ impl Snapshots {
             .collect())
     }
 
+    /// Unified patch for a pair of recorded snapshot trees. Never read a
+    /// caller-supplied Git revision or consult the project's live index.
+    pub fn diff(&self, before: &str, after: &str, files: &[String]) -> Result<String> {
+        let mut args = vec!["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-color", before, after, "--"];
+        args.extend(files.iter().map(String::as_str));
+        let raw = self.git_raw(&args)?;
+        Ok(String::from_utf8_lossy(&raw).into_owned())
+    }
+
+    pub fn restore_checked(&self, before: &str, after: &str, files: &[String]) -> Result<()> {
+        let now = self.track()?;
+        let later = self.changed(after, &now)?;
+        if let Some(f) = files.iter().find(|f| later.contains(f)) {
+            bail!("{f} changed since this snapshot; refusing to overwrite it");
+        }
+        self.restore(before, files)
+    }
+
     /// Put `files` back as they were in `tree`; files that did not exist
     /// there are removed.
     pub fn restore(&self, tree: &str, files: &[String]) -> Result<()> {
         for f in files {
-            let exists = !self.git(&["ls-tree", "--name-only", tree, "--", f])?.is_empty();
+            if !Path::new(f).components().all(|c| matches!(c, std::path::Component::Normal(_))) || f.is_empty() {
+                bail!("invalid snapshot path {f:?}");
+            }
+            let exists = !self.git(&["--literal-pathspecs", "ls-tree", "--name-only", tree, "--", f])?.is_empty();
             if exists {
-                self.git(&["checkout", tree, "--", f])?;
+                self.git(&["--literal-pathspecs", "checkout", tree, "--", f])?;
             } else {
                 let p = self.work_tree.join(f);
                 if p.exists() || p.symlink_metadata().is_ok() {

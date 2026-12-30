@@ -45,7 +45,7 @@ pub async fn ask(handle: &Handle, who: &str, question: &str, cancel: &Cancellati
     for _ in 0..2 {
         let req = Request { system: &sent.system, messages: &msgs, tools: &sent.tools, thinking: sent.thinking, session_id: Some(&sent.session_id), max_tokens: Some(16_000) };
         let mut on = |_d: bp_types::Delta| {};
-        let r = bp_llm::stream(&sent.client, &sent.model, &req, cancel, None, &mut on).await.map_err(|e| e.to_string())?;
+        let r = sent.budget.stream(&sent.client, &sent.model, &req, cancel, None, &mut on).await.map_err(|e| e.to_string())?;
         used.add(&r.usage);
         let text = r.message.text();
         if !text.trim().is_empty() {
@@ -438,6 +438,7 @@ impl bp_core::Tool for AskSessionTool {
             let d = &v["data"];
             let ans = d["answer"].as_str().unwrap_or("").trim();
             let u = &d["usage"];
+            ctx.env.budget.charge_estimate(u["usd"].as_f64(), serde_json::from_value(u.clone()).unwrap_or_default());
             let note = cost_note(
                 u["input"].as_u64().unwrap_or(0) + u["cache_write"].as_u64().unwrap_or(0),
                 u["cache_read"].as_u64().unwrap_or(0),
@@ -450,6 +451,7 @@ impl bp_core::Tool for AskSessionTool {
             let r = ask_closed(c, question, &from, &ctx.cancel).await;
             match r {
                 Ok((ans, u, usd)) => {
+                    ctx.env.budget.charge_estimate(usd, u);
                     let note = cost_note(u.input + u.cache_write, u.cache_read, usd);
                     let meta = if note.is_empty() { String::new() } else { format!("\n\n[{label} (closed) · {note}]") };
                     bp_core::ToolOutput::ok(format!("{ans}{meta}"))

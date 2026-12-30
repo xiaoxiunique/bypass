@@ -223,6 +223,10 @@ pub enum SessionState {
 pub enum AgentEvent {
     AgentStart,
     AgentEnd,
+    /// A subagent was queued, progressed or finished (including isolated changes).
+    Subagent { agent: serde_json::Value },
+    /// Terminal result of one submission, including any pursuit and children.
+    RunResult { #[serde(flatten)] result: serde_json::Value },
     TurnStart { turn_id: String },
     TurnEnd { turn_id: String, reason: TurnEndReason, usage: Usage, steps: u32, duration_ms: u64 },
     MessageStart { role: Role },
