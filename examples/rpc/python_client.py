@@ -36,6 +36,7 @@ def main() -> int:
 
     send({"id": 1, "type": "prompt", "message": prompt})
 
+    task_code = 1
     for raw in proc.stdout:
         ev = json.loads(raw)
         kind = ev.get("type")
@@ -52,14 +53,21 @@ def main() -> int:
                 for q in ev.get("questions", [])
             ]
             send({"id": 2, "type": "answer", "question_id": ev["id"], "answers": answers})
-        elif kind == "state" and ev.get("state") == "idle" and ev.get("message") == "settled":
+        elif kind == "run_result":
+            task_code = ev["exit_code"]
+            print(f"\n[{ev['status']}] {ev['reason']}", file=sys.stderr)
+        elif kind == "response" and not ev["success"]:
+            print(f"\n[request failed] {ev['error']}", file=sys.stderr)
+            if ev["id"] == 1:
+                break
+        elif kind == "state" and ev.get("message") == "settled":
             print()
             break
         elif kind == "error":
             print(f"\n[error] {ev.get('message')}", file=sys.stderr)
 
     proc.stdin.close()
-    return proc.wait()
+    return proc.wait() or task_code
 
 
 if __name__ == "__main__":

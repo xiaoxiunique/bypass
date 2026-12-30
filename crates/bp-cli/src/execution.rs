@@ -221,6 +221,11 @@ pub async fn run(agent: &mut Agent, input: PendingInput, goal: &SharedGoal, bg: 
     run_inner(agent, input, goal, bg, false).await
 }
 
+/// Recheck a saved pursuit before asking the worker to repeat anything.
+pub async fn resume(agent: &mut Agent, input: PendingInput, goal: &SharedGoal, bg: &mut Background) -> Value {
+    run_inner(agent, input, goal, bg, true).await
+}
+
 async fn run_inner(agent: &mut Agent, input: PendingInput, goal: &SharedGoal, bg: &mut Background, recheck: bool) -> Value {
     let start = Start::new(agent, &bg.fleet, input.client_id.clone());
     agent.handle().set_parent_cancel(bg.cancel.clone());

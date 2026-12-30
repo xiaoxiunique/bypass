@@ -25,6 +25,8 @@ const send = (cmd: Record<string, unknown>) => {
 
 const rl = createInterface({ input: proc.stdout });
 let sentPrompt = false;
+let taskCode = 1;
+const exit = new Promise<number>((resolve) => proc.on("close", (code) => resolve(code ?? 1)));
 
 for await (const line of rl) {
   if (!line.trim()) continue;
@@ -48,7 +50,13 @@ for await (const line of rl) {
       q.options?.[0]?.label ? [q.options[0].label] : ["continue"],
     );
     send({ id: 2, type: "answer", question_id: ev.id, answers });
-  } else if (ev.type === "state" && ev.state === "idle" && ev.message === "settled") {
+  } else if (ev.type === "run_result") {
+    taskCode = ev.exit_code;
+    console.error(`\n[${ev.status}] ${ev.reason}`);
+  } else if (ev.type === "response" && !ev.success) {
+    console.error(`\n[request failed] ${ev.error}`);
+    if (ev.id === 1) break;
+  } else if (ev.type === "state" && ev.message === "settled") {
     process.stdout.write("\n");
     break;
   } else if (ev.type === "error") {
@@ -57,5 +65,4 @@ for await (const line of rl) {
 }
 
 proc.stdin.end();
-const code = await new Promise<number>((resolve) => proc.on("close", (c) => resolve(c ?? 0)));
-process.exit(code);
+process.exit((await exit) || taskCode);

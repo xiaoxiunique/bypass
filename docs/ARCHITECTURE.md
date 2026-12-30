@@ -49,7 +49,7 @@ Every auxiliary feature reuses that exact prefix and only appends at the tail:
 ### 4. External Host & Lifecycle Protocol
 
 `bp` integrates with any terminal multiplexer, IDE, or orchestrator via two standard mechanisms:
-- **RPC mode (`bp --rpc`)**: emits `{"type":"session_info","session_id":...}` first, then JSONL `AgentEvent` lines on stdout; reads JSONL commands (`prompt`, `steer`, `queue`, `abort`, `answer`, `dismiss`, `set_model`, etc.) on stdin.
+- **[RPC v2](RPC.md)** uses one agent owner, one stdout writer and a per-attachment event journal in `bp-cli/src/rpc/server.rs`. The server polls the exclusive operation alongside input and events. Live controls, cancellation and questions remain responsive while a verifier runs. Switching sessions replaces the agent and its resources and starts a new stream.
 - **Lifecycle hooks (`[hooks]` or `BP_LIFECYCLE_COMMAND`)**: invokes an external command with a JSON payload on stdin for `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `Waiting`, `Stop` (including `last_assistant_message` and `tools_used`), `Error`, `SessionEnd`, and `Auto*` events.
 
 ### 5. Autonomous runs
@@ -62,4 +62,4 @@ An isolated child starts on a dedicated branch and checkout. Its prompt, working
 
 ### 6. Offline-First Testing
 
-Tests never touch the network. `bp_core::testkit::Mock` runs a local scripted SSE server that queues responses and records exact HTTP request JSON bodies, enabling deterministic end-to-end verification of streaming, preemption, retries, compaction, prompt-cache stability, RPC, and subagents in seconds.
+Tests use a local scripted SSE server, `bp_core::testkit::Mock`, to queue responses and record request bodies. The process tests in `crates/bp-cli/tests/runtime.rs` launch the actual executable with disposable state, configuration and working directories. Run them with `cargo test -p bp-cli --test runtime`.

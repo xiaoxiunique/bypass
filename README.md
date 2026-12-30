@@ -43,7 +43,7 @@
 4. **Reverse Mode for targets you are authorized to analyze (`bp --reverse`, `/reverse`)**
    - For security audits, interoperability and debugging your own clients: a Startup Gate (target, scope, tools, delivery) before any deliverable is written or anything but a read-only probe runs, graded evidence (E1 runtime … E4 guess), a circuit breaker that stops dynamic hooking after three failures until new static evidence is found, and 16 built-in playbooks covering web, Android, iOS, macOS, mini-programs and native binaries. Enforced by hooks, shared with subagents, kept across compaction. See [docs/REVERSE_MODE_SOP.md](docs/REVERSE_MODE_SOP.md).
 5. **Embeddable headless coding runtime in under 20 MB (`bp --rpc`)**
-   - Model-agnostic (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages) over a clean JSONL stdio protocol with zero-dependency [Python](examples/rpc/python_client.py) and [TypeScript](examples/rpc/ts_client.ts) examples — see [docs/RPC.md](docs/RPC.md).
+   - [JSONL RPC v2](docs/RPC.md) supports session forks and switching, task and budget controls, diff preview and restore, event replay and recovery. Existing stdio prompts still work. See the [Python](examples/rpc/python_client.py) and [TypeScript](examples/rpc/ts_client.ts) clients.
 
 ## Benchmarks
 

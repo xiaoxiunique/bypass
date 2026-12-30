@@ -362,7 +362,7 @@ pub fn delete(id: &str) -> Result<PathBuf> {
 }
 
 /// A summary row returned by list/search.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct SessionRow {
     pub id: String,
     pub title: Option<String>,

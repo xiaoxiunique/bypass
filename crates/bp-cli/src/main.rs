@@ -756,30 +756,7 @@ async fn run(cli: Cli) -> Result<i32> {
     };
     let code = if cli.rpc {
         let built = setup::build(&opts)?;
-        if let Some(l) = &built.lifecycle {
-            l.fire("SessionStart", None, None, None);
-        }
-        let mcp = built.mcp.clone();
-        let fleet = built.fleet.clone();
-        let lsp = built.lsp.clone();
-        rpc::serve(
-            built.agent,
-            tokio::io::stdin(),
-            tokio::io::stdout(),
-            Some(fleet.clone()),
-            built.questions.clone(),
-        )
-        .await;
-        bp_tools::terminals::global().shutdown();
-        fleet.stop_all();
-        mcp.shutdown();
-        if let Some(lsp) = lsp {
-            lsp.shutdown_all().await;
-        }
-        if let Some(l) = &built.lifecycle {
-            l.fire("SessionEnd", None, None, None);
-            l.flush().await;
-        }
+        rpc::serve_stdio(built, opts, wt_guard.is_some()).await;
         Ok(0)
     } else {
         match &cli.prompt {

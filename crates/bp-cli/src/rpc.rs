@@ -3,16 +3,9 @@
 //! per-session unix socket can reuse it.
 
 use bp_core::{Agent, Handle, PendingInput};
-use bp_types::AgentEvent;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, oneshot};
-
-/// Work that needs the agent itself, done between turns.
-enum Job {
-    Prompt(PendingInput),
-    Call { cmd: Value, reply: oneshot::Sender<Result<Value, String>> },
-}
+mod server;
+pub use server::serve_stdio;
 
 pub fn response(id: &Value, command: &str, r: Result<Value, String>) -> Value {
     match r {
@@ -27,9 +20,18 @@ pub fn pending_from(cmd: &Value) -> Result<PendingInput, String> {
     if let Some(id) = cmd.get("client_id").and_then(Value::as_str) {
         p.client_id = id.to_string();
     }
-    if let Some(imgs) = cmd.get("images").and_then(Value::as_array) {
-        for i in imgs.iter().filter_map(Value::as_str) {
-            p.images.push((i.to_string(), mime_for(i)));
+    if let Some(images) = cmd.get("images").filter(|v| !v.is_null()) {
+        for image in images.as_array().ok_or("images must be an array")? {
+            let (path, mime) = match image {
+                Value::String(path) => (path.as_str(), mime_for(path)),
+                Value::Array(pair) if pair.len() == 2 => (
+                    pair[0].as_str().ok_or("expected an image path")?,
+                    pair[1].as_str().filter(|m| m.starts_with("image/") && m.len() > 6).ok_or("expected image MIME type")?.to_string(),
+                ),
+                _ => return Err("each image must be a path or [path, mime]".into()),
+            };
+            if path.is_empty() { return Err("empty image path".into()); }
+            p.images.push((path.to_string(), mime));
         }
     }
     Ok(p)
@@ -48,22 +50,14 @@ fn mime_for(path: &str) -> String {
 /// Commands answered from the handle alone, so they work mid-turn.
 pub fn handle_cmd(h: &Handle, kind: &str, cmd: &Value) -> Option<Result<Value, String>> {
     Some(match kind {
-        "steer" => {
-            if !h.is_running() {
-                return Some(Err("NoActiveTurn".into()));
+        "steer" => pending_from(cmd).and_then(|p| {
+            let id = p.client_id.clone();
+            match h.try_steer(p) {
+                Ok(true) => Ok(json!({"client_id":id})),
+                Ok(false) => Ok(json!({"client_id":id, "rejected":true})),
+                Err(_) => Err("NoActiveTurn".into()),
             }
-            match pending_from(cmd) {
-                Ok(p) => {
-                    let id = p.client_id.clone();
-                    if h.steer(p) {
-                        Ok(json!({"client_id": id}))
-                    } else {
-                        Ok(json!({"client_id": id, "rejected": true}))
-                    }
-                }
-                Err(e) => Err(e),
-            }
-        }
+        }),
         "queue" | "follow_up" => pending_from(cmd).map(|p| {
             let id = p.client_id.clone();
             h.queue(p);
@@ -101,10 +95,67 @@ pub fn handle_cmd(h: &Handle, kind: &str, cmd: &Value) -> Option<Result<Value, S
     })
 }
 
-async fn agent_call(agent: &mut Agent, cmd: &Value) -> Result<Value, String> {
+async fn agent_call(agent: &mut Agent, fleet: &bp_tools::fleet::Fleet, cmd: &Value) -> Result<Value, String> {
     let kind = cmd.get("type").and_then(Value::as_str).unwrap_or("");
     match kind {
         "get_messages" => Ok(serde_json::to_value(&agent.messages).map_err(|e| e.to_string())?),
+        "agent.diff" => {
+            let id = cmd["agent_id"].as_str().ok_or("missing agent_id")?;
+            let (diff, truncated) = crate::worktree::preview(fleet, id).await?;
+            Ok(json!({"diff":diff,"truncated":truncated,"worktree":fleet.worktree(id)}))
+        }
+        "compact" | "session.compact" => {
+            let (before, after) = agent.compact("manual").await?;
+            Ok(json!({"tokens_before":before,"tokens_after":after}))
+        }
+        "undo" => Ok(json!({"files": agent.undo().await?})),
+        "redo" => Ok(json!({"files": agent.redo().await?})),
+        "diff.list" => {
+            let changes: Vec<_> = agent.changes().iter().enumerate().map(|(index,c)|
+                json!({"index":index,"files":c.files,"before":c.before,"after":c.after})
+            ).collect();
+            Ok(json!({"changes":changes}))
+        }
+        "diff.show" => {
+            let index = match cmd.get("index") {
+                None => agent.changes().len().saturating_sub(1),
+                Some(i) => i.as_u64().ok_or("invalid diff index")? as usize,
+            };
+            let change = agent.changes().get(index).ok_or("no such diff")?;
+            let (before, after) = (change.before.clone(), change.after.clone());
+            let snapshots = agent.snapshots.clone().ok_or("snapshots are off")?;
+            let files = change.files.clone();
+            let diff = tokio::task::spawn_blocking(move || snapshots.diff(&before, &after, &files))
+                .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            Ok(json!({"index": index,"files": change.files, "diff":diff}))
+        }
+        "diff.restore" => {
+            let last = agent.changes().last().ok_or("nothing to restore")?;
+            if cmd.get("index").is_some_and(|i| i.as_u64() != Some((agent.changes().len() - 1) as u64))
+                || cmd.get("after").is_some_and(|id| id.as_str() != Some(&last.after)) {
+                return Err("the latest diff changed; refresh diff.list".into());
+            }
+            let files = serde_json::from_value(cmd["files"].clone()).map_err(|_| "expected files: string[]")?;
+            Ok(json!({"files": agent.restore_files(files).await?}))
+        }
+        "session.list" => {
+            let cwd = (cmd["all"] != true).then(|| agent.cwd.clone());
+            let limit = cmd["limit"].as_u64().unwrap_or(50).clamp(1, 500) as usize;
+            let rows = tokio::task::spawn_blocking(move || {
+                bp_core::index::sync()?;
+                bp_core::index::list(cwd.as_deref(), false, limit)
+            }).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            Ok(json!({"sessions":rows}))
+        }
+        "session.fork" => {
+            let source = bp_core::session::find_by_id(&agent.session_id).ok_or("fork requires a saved session")?;
+            let title = cmd["title"].as_str().filter(|t| !t.trim().is_empty()).map(str::to_owned)
+                .unwrap_or_else(|| format!("Fork of {}", crate::sessions::short_id(&agent.session_id)));
+            let cwd = agent.cwd.clone();
+            let id = tokio::task::spawn_blocking(move || crate::setup::fork_session(&source, &cwd, Some(&title), None))
+                .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            Ok(json!({"session_id":id,"forked_from":agent.session_id}))
+        }
         "set_thinking" => {
             let l = cmd.get("level").and_then(Value::as_str).ok_or("missing `level`")?;
             agent.set_thinking(bp_llm::ThinkingLevel::parse(l).ok_or_else(|| format!("unknown level {l}"))?);
@@ -120,6 +171,32 @@ async fn agent_call(agent: &mut Agent, cmd: &Value) -> Result<Value, String> {
         "get_model" => Ok(json!({"model": agent.model.label(), "thinking": agent.model.info.effective_thinking(agent.thinking).as_str()})),
         other => Err(format!("unknown command {other:?}")),
     }
+}
+
+fn positive(v: &Value, name: &str) -> Result<u64, String> {
+    v.as_u64().filter(|n| *n > 0).ok_or_else(|| format!("{name} must be a positive integer"))
+}
+
+fn goal_from(cmd: &Value) -> Result<crate::goal::Goal, String> {
+    use crate::goal::Goal;
+    let condition = cmd.get("condition").or_else(|| cmd.get("goal")).or_else(|| cmd.get("message"))
+        .map(|v| v.as_str().ok_or("expected a goal string")).transpose()?.unwrap_or("").trim();
+    let verify = cmd.get("verify").map(|v| v.as_str().map(str::trim).filter(|v| !v.is_empty()).ok_or("expected a verification command")).transpose()?;
+    if condition.is_empty() && verify.is_none() { return Err("provide condition or verify".into()); }
+    let mut g = match cmd.get("mode").map(|v| v.as_str().unwrap_or("")) {
+        None | Some("goal") => Goal::new(condition),
+        Some("auto") if verify.is_none() => Goal::auto(condition),
+        _ => return Err("expected mode goal or auto (verify requires goal)".into()),
+    };
+    g.verify = verify.map(str::to_owned);
+    if let Some(timeout) = cmd.get("verify_timeout_secs") {
+        if verify.is_none() { return Err("verify_timeout_secs requires verify".into()); }
+        g.verify_timeout_secs = positive(timeout, "verify_timeout_secs")?;
+    }
+    if let Some(n) = cmd.get("max_turns") {
+        g.turn_limit = Some(u32::try_from(positive(n, "max_turns")?).map_err(|_| "max_turns too large")?);
+    }
+    Ok(g)
 }
 
 /// `answer`: the UI's choices for a pending `question` (one list of labels per question).
@@ -144,153 +221,24 @@ fn dismiss(questions: Option<&bp_tools::agents::Questions>, cmd: &Value) -> Resu
     }
 }
 
-/// Serve until the input closes. Returns once the agent is idle.
-/// `questions`: the `question` tool's bridge, answered by the `answer` command.
-pub async fn serve<R, W>(mut agent: Agent, reader: R, writer: W, fleet: Option<std::sync::Arc<bp_tools::fleet::Fleet>>, questions: Option<std::sync::Arc<bp_tools::agents::Questions>>)
-where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    let h = agent.handle();
-    let session_id = agent.session_id.clone();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
-    // First line: which session this is, so whoever runs us can --resume it.
-    let _ = out_tx.send(json!({"type": "session_info", "session_id": session_id}));
-    // One writer: responses and events never interleave mid-line.
-    let writer_task = tokio::spawn(async move {
-        let mut w = writer;
-        while let Some(v) = out_rx.recv().await {
-            let mut line = serde_json::to_string(&v).unwrap_or_default();
-            line.push('\n');
-            if w.write_all(line.as_bytes()).await.is_err() {
-                break;
-            }
-            let _ = w.flush().await;
-        }
-    });
-    let forwarder = {
-        let mut rx = h.subscribe();
-        let out = out_tx.clone();
-        tokio::spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(ev) => {
-                        if out.send(serde_json::to_value(&ev).unwrap_or_default()).is_err() {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(_) => break,
-                }
-            }
-        })
-    };
-    let (job_tx, mut job_rx) = mpsc::unbounded_channel::<Job>();
-    // Background subagents report as a new turn when the agent is idle.
-    if let Some(f) = &fleet {
-        let (idle_tx, mut idle_rx) = mpsc::unbounded_channel::<bp_core::PendingInput>();
-        f.attach(bp_tools::fleet::Delivery { handle: h.clone(), idle: idle_tx.clone() });
-        // So do background commands that end on their own.
-        bp_tools::terminals::global().attach(&session_id, bp_tools::fleet::Delivery { handle: h.clone(), idle: idle_tx });
-        let jobs = job_tx.clone();
-        tokio::spawn(async move {
-            while let Some(p) = idle_rx.recv().await {
-                if jobs.send(Job::Prompt(p)).is_err() {
-                    break;
-                }
-            }
-        });
-    }
-    let runner = tokio::spawn(async move {
-        while let Some(job) = job_rx.recv().await {
-            match job {
-                Job::Prompt(p) => {
-                    agent.run_until_idle(p).await;
-                    let _ = agent.handle().events.send(AgentEvent::State { state: agent.handle().state(), message: Some("settled".into()) });
-                }
-                Job::Call { cmd, reply } => {
-                    let _ = reply.send(agent_call(&mut agent, &cmd).await);
-                }
-            }
-        }
-    });
-
-    let mut lines = BufReader::new(reader).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let line = line.trim_end_matches('\r').trim();
-        if line.is_empty() {
-            continue;
-        }
-        let cmd: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = out_tx.send(response(&Value::Null, "parse", Err(format!("invalid JSON: {e}"))));
-                continue;
-            }
-        };
-        let id = cmd.get("id").cloned().unwrap_or(Value::Null);
-        let kind = cmd.get("type").and_then(Value::as_str).unwrap_or("").to_string();
-        if kind == "prompt" {
-            // Codex's turn/start: busy means steer.
-            let r = pending_from(&cmd).map(|p| {
-                let cid = p.client_id.clone();
-                match h.try_steer(p) {
-                    Ok(steered) => json!({"client_id": cid, "steered": steered}),
-                    Err(p) => {
-                        let _ = job_tx.send(Job::Prompt(p));
-                        json!({"client_id": cid})
-                    }
-                }
-            });
-            let _ = out_tx.send(response(&id, &kind, r));
-            continue;
-        }
-        if kind == "answer" {
-            let _ = out_tx.send(response(&id, &kind, answer(questions.as_deref(), &cmd)));
-            continue;
-        }
-        if kind == "dismiss" {
-            let _ = out_tx.send(response(&id, &kind, dismiss(questions.as_deref(), &cmd)));
-            continue;
-        }
-        if let Some(r) = handle_cmd(&h, &kind, &cmd) {
-            let _ = out_tx.send(response(&id, &kind, r));
-            continue;
-        }
-        let (tx, rx) = oneshot::channel();
-        let _ = job_tx.send(Job::Call { cmd: cmd.clone(), reply: tx });
-        let out = out_tx.clone();
-        tokio::spawn(async move {
-            let r = rx.await.unwrap_or_else(|_| Err("agent stopped".into()));
-            let _ = out.send(response(&id, &kind, r));
-        });
-    }
-    if let Some(q) = &questions {
-        if q.close() > 0 {
-            h.abort();
-        }
-    }
-    if let Some(f) = &fleet {
-        f.detach();
-        bp_tools::terminals::global().detach(&session_id);
-    }
-    drop(job_tx);
-    let _ = runner.await;
-    // Let the last events reach the writer before closing it.
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    forwarder.abort();
-    drop(out_tx);
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), writer_task).await;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::server::serve;
     use bp_core::testkit::{self, slow_text, text, user_texts, Mock};
     use bp_core::{AgentSetup, RetryPolicy, ToolRegistry};
     use std::sync::Arc;
     use std::time::Duration;
-    use tokio::io::AsyncBufReadExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    #[test]
+    fn accepts_both_image_formats_without_silently_dropping_a_bad_image() {
+        let input = pending_from(&json!({"message":"read","images":["a.jpg",["b","image/webp"]]})).unwrap();
+        assert_eq!(input.images, vec![("a.jpg".into(),"image/jpeg".into()), ("b".into(),"image/webp".into())]);
+        for bad in [json!([["x"]]), json!([true]), json!([["x","text/plain"]]), json!("x")] {
+            assert!(pending_from(&json!({"message":"read","images":bad})).is_err());
+        }
+    }
 
     async fn agent(m: &Mock) -> Agent {
         agent_with(m, ToolRegistry::new()).await
